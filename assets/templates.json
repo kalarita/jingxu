@@ -1,0 +1,35 @@
+[
+  {
+    "id": "natural-dim",
+    "terrain": [],
+    "light": ["dim"],
+    "targetMedian": 0.43,
+    "maxExposureEV": 0.32,
+    "maxShadowLift": 0.17,
+    "maxHighlightReduction": 0.12,
+    "vibrance": 0.025,
+    "maxAddedHighlightClipping": 0.002
+  },
+  {
+    "id": "natural-backlit",
+    "terrain": [],
+    "light": ["backlit", "sunset"],
+    "targetMedian": 0.39,
+    "maxExposureEV": 0.15,
+    "maxShadowLift": 0.08,
+    "maxHighlightReduction": 0.17,
+    "vibrance": 0.015,
+    "maxAddedHighlightClipping": 0.002
+  },
+  {
+    "id": "natural-daylight",
+    "terrain": [],
+    "light": ["daylight"],
+    "targetMedian": 0.43,
+    "maxExposureEV": 0.20,
+    "maxShadowLift": 0.09,
+    "maxHighlightReduction": 0.10,
+    "vibrance": 0.02,
+    "maxAddedHighlightClipping": 0.002
+  }
+]

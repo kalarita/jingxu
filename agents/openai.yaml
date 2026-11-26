@@ -1,0 +1,4 @@
+interface:
+  display_name: "macOS 照片整理与修图"
+  short_description: "在 macOS 上本地分析风景照片、生成修图预览并在审核后写回"
+  default_prompt: "用 $mac-photo-workflow 分析最近三天的风景照片，并生成修图预览。"

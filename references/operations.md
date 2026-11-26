@@ -1,0 +1,11 @@
+# 使用与运行
+
+The interface is `scripts/photo --help` and `scripts/photo COMMAND --help`. It uses Python 3.9+ from macOS/Xcode Command Line Tools and compiles the bundled Swift sources with the local Apple SDK. It is intended for macOS 15 or later. Run `scripts/photo doctor` for a local build and template check. Add `--photos` to check the Photos permission specifically. On machines with multiple Photos libraries, PhotoKit operates on the System Photo Library.
+
+`~/Library/Application Support/Mac Photo Workflow/` contains the signed native helper, previews, job reports, local templates, and incremental scan state. `MAC_PHOTO_WORKFLOW_STATE` selects an isolated path for local testing. Rebuilding after a native source change can require a fresh macOS Photos permission. Give Alfred and Codex the same default state directory and skill installation.
+
+The Alfred package adds a **Mac Photo Workflow — 查看修图预览** Universal Action for Finder images (requires Alfred Powerpack). From the repository root, run `/usr/bin/python3 scripts/build-alfred-workflow.py` to build the importable workflow in `dist/`. Import it, then select a file and open Alfred Universal Actions. It opens a local preview and keeps the original file. It uses the default skill location under `~/.codex/skills/mac-photo-workflow`, or a custom absolute command path if configured. Album review can be completed in Photos separately.
+
+Review assets are JPEGs with a job-specific filename. Photos keeps them as independent items until an explicit cleanup. Preview-only guards cover HDR or RAW inputs and assets with existing adjustments; Live Photo writeback uses the original paired video, applies the adjustments to frames and rejects recognized HDR video formats. If an original changed after preview generation, create a new plan. File inputs work as local previews and have no Photos writeback target.
+
+WeChat archive queries an optional read-only SQLite index, then matches its source identifiers to PhotoKit asset IDs. It never modifies that index. Photos schema or protection changes can make the metadata branch unavailable. The screenshot rule still uses public PhotoKit metadata. Archive membership changes leave the original photos in the library.
