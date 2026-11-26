@@ -86,7 +86,8 @@ with tempfile.TemporaryDirectory(prefix="jingxu-state-check-") as temp:
             assert data["items"][0]["version"] == "current"
             assert data["items"][0]["hdr"] is True
             assert data["items"][0]["hdrGainMap"] is True
-            return {"items": [{"key": row_hdr_gm["key"], "status": "applied", "hdrPreserved": True}]}
+            assert data["deletePreviews"] is True
+            return {"items": [{"key": row_hdr_gm["key"], "status": "applied", "hdrPreserved": True}], "previewsDeleted": 0}
         if action == "revert":
             assert data == {"id": "original-hdr-gm", "key": row_hdr_gm["key"]}
             return {"status": "reverted"}

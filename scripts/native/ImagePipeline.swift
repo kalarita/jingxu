@@ -408,6 +408,7 @@ struct ImagePipeline {
             ],
             kCGImagePropertyTIFFDictionary as String: [
                 kCGImagePropertyTIFFImageDescription as String: caption,
+                kCGImagePropertyTIFFSoftware as String: "Jingxu Photos Preview",
             ],
         ]
     }

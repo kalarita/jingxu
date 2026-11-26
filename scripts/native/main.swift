@@ -946,6 +946,9 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
         if !toRemovePending.isEmpty, let pending {
             PHAssetCollectionChangeRequest(for: pending)?.removeAssets(toRemovePending as NSArray)
         }
+        if let latestApproval {
+            PHAssetCollectionChangeRequest(for: latestApproval)?.removeAssets([preview] as NSArray)
+        }
     }
     committed = true
     var response: JSON = [
@@ -961,16 +964,47 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
 
 func apply(_ request: JSON, scratch: URL) -> JSON {
     let items = (request["items"] as? [JSON]) ?? []
-    let results: [JSON] = items.map { row in
+    let deletePreviews = (request["deletePreviews"] as? Bool) ?? true
+    var previewsToDelete = [PHAsset]()
+    var deleteIndices = [Int]()
+    var results = [JSON]()
+    for (idx, row) in items.enumerated() {
         var trackedImportID = row["importedAssetID"] as? String
-        do { return try applyOne(row, network: request["network"] as? Bool == true, scratch: scratch, trackedImportID: &trackedImportID) }
-        catch {
+        do {
+            let outcome = try applyOne(row, network: request["network"] as? Bool == true, scratch: scratch, trackedImportID: &trackedImportID)
+            results.append(outcome)
+            if deletePreviews, outcome["status"] as? String == "applied",
+               let pid = row["previewID"] as? String,
+               let filename = row["filename"] as? String,
+               let origID = row["id"] as? String,
+               pid != origID,
+               let preview = asset(pid),
+               managedName(preview, expected: filename) {
+                previewsToDelete.append(preview)
+                deleteIndices.append(idx)
+            }
+        } catch {
             var out: JSON = ["key": row["key"] ?? "", "status": "blocked", "reason": describe(error)]
             if let trackedImportID { out["importedAssetID"] = trackedImportID }
-            return out
+            results.append(out)
         }
     }
-    return ["items": results]
+    var deletedCount = 0
+    var cleanupWarning: String?
+    if !previewsToDelete.isEmpty {
+        do {
+            try changes { PHAssetChangeRequest.deleteAssets(previewsToDelete as NSArray) }
+            deletedCount = previewsToDelete.count
+            for idx in deleteIndices {
+                results[idx]["previewDeleted"] = true
+            }
+        } catch {
+            cleanupWarning = describe(error)
+        }
+    }
+    var out: JSON = ["items": results, "previewsDeleted": deletedCount]
+    if let cleanupWarning { out["previewCleanupWarning"] = cleanupWarning }
+    return out
 }
 
 func revert(_ request: JSON) throws -> JSON {

@@ -584,7 +584,8 @@ def apply_command(args):
         return {"job": job["id"], "ready": [row["number"] for row in rows], "committed": False}
     if not rows:
         return {"job": job["id"], "items": [], "committed": True}
-    result = native("apply", items=[prepare_apply(row) for row in rows], network=job["network"])
+    delete_previews = not getattr(args, "keep_previews", False)
+    result = native("apply", items=[prepare_apply(row) for row in rows], network=job["network"], deletePreviews=delete_previews)
     by_key = {item["key"]: item for item in result["items"]}
     outcomes = []
     applied_ids = []
@@ -596,13 +597,18 @@ def apply_command(args):
             row["importedAssetID"] = outcome["importedAssetID"]
         if outcome.get("targetAlbum"):
             row["targetAlbum"] = outcome["targetAlbum"]
+        if outcome.get("previewDeleted"):
+            row["cleaned"] = True
         if outcome["status"] == "applied":
             applied_ids.append(row.get("importedAssetID") or row["id"])
         visible = {key: value for key, value in outcome.items() if key != "key"}
         outcomes.append({"item": row["number"], **visible})
     write_json(manifest, job)
     record_applied_for_incremental(applied_ids)
-    return {"job": job["id"], "items": outcomes, "committed": True}
+    out = {"job": job["id"], "items": outcomes, "previewsDeleted": result.get("previewsDeleted", 0), "committed": True}
+    if result.get("previewCleanupWarning"):
+        out["previewCleanupWarning"] = result["previewCleanupWarning"]
+    return out
 
 
 def revert_command(args):
@@ -978,6 +984,8 @@ def parse_args():
         if name == "review":
             command.add_argument("--no-sync-pending", action="store_true", help="Do not auto-remove decided items from 待审核")
             command.add_argument("--library")
+        if name == "apply":
+            command.add_argument("--keep-previews", action="store_true", help="Keep approved preview assets instead of auto-deleting after apply")
         if name == "cleanup":
             command.add_argument("--include-pending", action="store_true")
         command.set_defaults(handler=handler)
