@@ -75,7 +75,7 @@ ln -sfn "$repo_dir" "$HOME/.gemini/config/skills/jingxu-photos"
 
 ```sh
 ./scripts/photo shared-albums                                    # 列出可用的 iCloud 共享相簿
-./scripts/photo plan --shared-album "家庭旅行" --allow-download   # 扫描共享相簿并按模板生成预览（审核通过后 apply 时自动复制到个人图库「共享修图 · 家庭旅行」并无损写回）
+./scripts/photo plan --shared-album "家庭旅行" --allow-download   # 扫描共享相簿并按模板生成预览（审核通过后 apply 时自动复制到个人图库「共享修图 · 家庭旅行」并保留 HDR/P3 无损写回）
 ./scripts/photo archive --days 7 --wechat                        # 预演截图与微信图片归档（加 --commit 执行）
 ./scripts/photo cleanup JOB --commit                             # 删除 Apple Photos 中本任务发布的审核预览
 ./scripts/photo jobs                                             # 查看本地历史任务与磁盘占用

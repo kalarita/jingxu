@@ -436,7 +436,30 @@ func writeAssetResource(_ resource: PHAssetResource, to url: URL, network: Bool)
     if let problem { throw problem }
 }
 
-func cloneSharedAsset(_ shared: PHAsset, targetAlbumTitle: String, network: Bool, scratch: URL) throws -> PHAsset {
+func realImageExtension(for url: URL) -> String? {
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let typeID = CGImageSourceGetType(src) as String?,
+          let utType = UTType(typeID) else { return nil }
+    return utType.preferredFilenameExtension
+}
+
+func hasGainMap(at url: URL) -> Bool {
+    if CIImage(contentsOf: url, options: [.auxiliaryHDRGainMap: true]) != nil { return true }
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return false }
+    return CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil
+        || CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil
+}
+
+func normalizedFilename(_ original: String, realExt: String, fallbackStem: String) -> String {
+    let base = original.isEmpty ? fallbackStem : URL(fileURLWithPath: original).deletingPathExtension().lastPathComponent
+    let stem = base.isEmpty ? fallbackStem : base
+    let origExt = URL(fileURLWithPath: original).pathExtension.lowercased()
+    let allowedSame: Set<String> = realExt == "jpeg" ? ["jpg", "jpeg"] : [realExt.lowercased()]
+    let chosenExt = allowedSame.contains(origExt) && !origExt.isEmpty ? origExt : realExt
+    return "\(stem).\(chosenExt)"
+}
+
+func cloneSharedAsset(_ shared: PHAsset, targetAlbumTitle: String, expectHDRGainMap: Bool, network: Bool, scratch: URL) throws -> PHAsset {
     let resources = PHAssetResource.assetResources(for: shared)
     let photoRes = resources.first { $0.type == .photo } ?? resources.first { $0.type == .fullSizePhoto }
     let videoRes = shared.mediaSubtypes.contains(.photoLive)
@@ -444,24 +467,30 @@ func cloneSharedAsset(_ shared: PHAsset, targetAlbumTitle: String, network: Bool
         : nil
 
     let tag = UUID().uuidString.lowercased()
+    let rawTempURL = scratch.appendingPathComponent("shared-photo-raw-\(tag).bin")
     var photoURL: URL?
+    var origPhotoName = ""
     var photoName = "SharedPhoto-\(tag).jpg"
     var videoURL: URL?
     var videoName: String?
 
     defer {
+        try? FileManager.default.removeItem(at: rawTempURL)
         if let photoURL { try? FileManager.default.removeItem(at: photoURL) }
         if let videoURL { try? FileManager.default.removeItem(at: videoURL) }
     }
 
     if let photoRes {
-        let origName = resourceFilename(photoRes)
-        let ext = origName.isEmpty ? "jpg" : (URL(fileURLWithPath: origName).pathExtension.isEmpty ? "jpg" : URL(fileURLWithPath: origName).pathExtension)
-        let dest = scratch.appendingPathComponent("shared-photo-\(tag).\(ext)")
-        if (try? writeAssetResource(photoRes, to: dest, network: network)) != nil,
-           FileManager.default.fileExists(atPath: dest.path) {
-            photoURL = dest
-            if !origName.isEmpty { photoName = origName }
+        origPhotoName = resourceFilename(photoRes)
+        if (try? writeAssetResource(photoRes, to: rawTempURL, network: network)) != nil,
+           let detectedExt = realImageExtension(for: rawTempURL),
+           (!expectHDRGainMap || hasGainMap(at: rawTempURL)) {
+            let finalURL = scratch.appendingPathComponent("shared-photo-\(tag).\(detectedExt)")
+            try FileManager.default.moveItem(at: rawTempURL, to: finalURL)
+            photoURL = finalURL
+            photoName = normalizedFilename(origPhotoName, realExt: detectedExt, fallbackStem: "SharedPhoto-\(tag)")
+        } else {
+            try? FileManager.default.removeItem(at: rawTempURL)
         }
     }
     if photoURL == nil {
@@ -478,7 +507,7 @@ func cloneSharedAsset(_ shared: PHAsset, targetAlbumTitle: String, network: Bool
         let dest = scratch.appendingPathComponent("shared-photo-\(tag).\(ext)")
         try data.write(to: dest, options: .atomic)
         photoURL = dest
-        photoName = "SharedPhoto-\(tag).\(ext)"
+        photoName = normalizedFilename(origPhotoName, realExt: ext, fallbackStem: "SharedPhoto-\(tag)")
     }
     if let videoRes {
         let origVName = resourceFilename(videoRes)
@@ -569,7 +598,8 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
             guard !requestHDR || requestHDRGainMap else {
                 throw FlowError("Non-gain-map HDR photos are preview-only")
             }
-            let cloned = try cloneSharedAsset(shared, targetAlbumTitle: targetAlbumTitle ?? "共享修图", network: network, scratch: scratch)
+            let cloned = try cloneSharedAsset(shared, targetAlbumTitle: targetAlbumTitle ?? "共享修图",
+                                              expectHDRGainMap: requestHDRGainMap, network: network, scratch: scratch)
             trackedImportID = cloned.localIdentifier
             original = cloned
         }
