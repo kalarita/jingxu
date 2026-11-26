@@ -258,6 +258,22 @@ with tempfile.TemporaryDirectory(prefix="jingxu-state-check-") as temp:
             return {"status": "reverted"}
         if action == "cleanup":
             return {"removed": 1}
+        if action == "archive":
+            last_photos_payload.clear()
+            last_photos_payload.update(data)
+            return {"scanned": 10, "groups": [{"album": data.get("wechatAlbum", "微信图片"), "matched": 2, "toAdd": 2}], "committed": data["commit"]}
+        if action == "trips":
+            last_photos_payload.clear()
+            last_photos_payload.update(data)
+            return {
+                "scanned": 20, "withLocation": 12, "withoutLocation": 8,
+                "groups": [
+                    {"album": "2026.7·南京", "year": 2026, "month": 7, "place": "南京", "matched": 5, "toAdd": 5},
+                    {"album": "2026.8·南京", "year": 2026, "month": 8, "place": "南京", "matched": 7, "toAdd": 7},
+                ],
+                "folder": data.get("folder"),
+                "committed": data["commit"],
+            }
         raise AssertionError(action)
 
     workflow.native = shared_native
@@ -292,4 +308,25 @@ with tempfile.TemporaryDirectory(prefix="jingxu-state-check-") as temp:
     sh_args.item = None
     assert workflow.cleanup_command(sh_args)["removed"] == 1
 
-    print("All smoke tests passed (HDR Gain Map, RAW blocking, Shared Album clone/apply/revert, replan >12, incremental, templates, jobs/prune)")
+    # WeChat-only archive passes screenshots=False and optional custom album title
+    arch = workflow.archive_command(argparse.Namespace(
+        days=30, album=None, limit=100, wechat=False, wechat_only=True, wechat_album="微信", library=None, commit=False,
+    ))
+    assert arch["groups"][0]["album"] == "微信"
+    assert last_photos_payload["screenshots"] is False
+    assert last_photos_payload["wechatAlbum"] == "微信"
+    assert "db" in last_photos_payload
+
+    # Trips location-by-month grouping
+    trip_out = workflow.trips_command(argparse.Namespace(
+        days=None, from_date="2026-07-01", to_date="2026-08-31", place=["南京"], exclude_place=None,
+        folder="南京", min_photos=None, include_screenshots=False, include_videos=True, limit=1000, commit=False,
+    ))
+    assert [g["album"] for g in trip_out["groups"]] == ["2026.7·南京", "2026.8·南京"]
+    assert last_photos_payload["places"] == ["南京"]
+    assert last_photos_payload["folder"] == "南京"
+    assert last_photos_payload["includeVideos"] is True
+    assert "fromTimestamp" in last_photos_payload and "toTimestamp" in last_photos_payload
+    assert last_photos_payload["cachePath"].endswith("geocode-cache.json")
+
+    print("All smoke tests passed (HDR Gain Map, RAW blocking, Shared Album, WeChat-only archive, Trips by place/month, replan >12, incremental, templates, jobs/prune)")

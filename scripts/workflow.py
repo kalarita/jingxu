@@ -532,11 +532,53 @@ def source_database(location):
     return str(library.resolve() / "database" / "Photos.sqlite")
 
 
+def parse_date_timestamp(text, *, end_of_day=False):
+    try:
+        parsed = datetime.strptime(text, "%Y-%m-%d")
+    except ValueError as error:
+        raise WorkflowError(f"Expected YYYY-MM-DD date, got: {text}") from error
+    if end_of_day:
+        parsed = parsed.replace(hour=23, minute=59, second=59)
+    return parsed.astimezone().timestamp()
+
+
+def trips_command(args):
+    payload = {
+        "limit": args.limit,
+        "includeScreenshots": args.include_screenshots,
+        "includeVideos": args.include_videos,
+        "cachePath": str(STATE / "geocode-cache.json"),
+        "commit": args.commit,
+    }
+    if args.from_date:
+        payload["fromTimestamp"] = parse_date_timestamp(args.from_date, end_of_day=False)
+    if args.to_date:
+        payload["toTimestamp"] = parse_date_timestamp(args.to_date, end_of_day=True)
+    if args.days is not None:
+        payload["days"] = args.days
+    elif not args.from_date and not args.to_date:
+        payload["days"] = 90
+    if args.place:
+        payload["places"] = args.place
+    if args.exclude_place:
+        payload["excludePlaces"] = args.exclude_place
+    if args.min_photos is not None:
+        payload["minPhotos"] = args.min_photos
+    if args.folder:
+        payload["folder"] = args.folder
+    return native("trips", **payload)
+
+
 def archive_command(args):
     payload = scope_args(args)
     payload["commit"] = args.commit
-    if args.wechat:
+    wechat_only = getattr(args, "wechat_only", False)
+    if wechat_only:
+        payload["screenshots"] = False
+    if args.wechat or wechat_only:
         payload["db"] = source_database(args.library)
+        if getattr(args, "wechat_album", None):
+            payload["wechatAlbum"] = args.wechat_album
     return native("archive", **payload)
 
 
@@ -768,10 +810,26 @@ def parse_args():
 
     archive = commands.add_parser("archive")
     options_for_scope(archive, limit=100)
-    archive.add_argument("--wechat", action="store_true")
+    archive.add_argument("--wechat", action="store_true", help="Also file WeChat-saved photos into the WeChat album")
+    archive.add_argument("--wechat-only", action="store_true", help="Only file WeChat-saved photos (skip screenshots)")
+    archive.add_argument("--wechat-album", help="Custom album title for WeChat photos (default: 微信图片)")
     archive.add_argument("--library")
     archive.add_argument("--commit", action="store_true")
     archive.set_defaults(handler=archive_command)
+
+    trips = commands.add_parser("trips", help="Group photos by location and month into albums like 2026.7·南京")
+    trips.add_argument("--days", type=in_range(1, 3650))
+    trips.add_argument("--from", dest="from_date", help="Start date YYYY-MM-DD (inclusive)")
+    trips.add_argument("--to", dest="to_date", help="End date YYYY-MM-DD (inclusive)")
+    trips.add_argument("--place", action="append", help="Filter to a place/city name (repeatable), e.g. --place 南京")
+    trips.add_argument("--exclude-place", action="append", help="Exclude a place/city name (repeatable)")
+    trips.add_argument("--folder", help="Optional Apple Photos folder to nest created YYYY.M·地点 albums under")
+    trips.add_argument("--min-photos", type=in_range(1, 500), help="Minimum photos per monthly group")
+    trips.add_argument("--include-screenshots", action="store_true")
+    trips.add_argument("--include-videos", action="store_true")
+    trips.add_argument("--limit", type=in_range(1, 5000), default=1000)
+    trips.add_argument("--commit", action="store_true")
+    trips.set_defaults(handler=trips_command)
 
     template = commands.add_parser("template")
     template_modes = template.add_subparsers(dest="template_action", required=True)

@@ -246,15 +246,52 @@ struct ImagePipeline {
 
     func terrain(from labels: [SceneLabel]) -> String? {
         let categories: [(String, Set<String>)] = [
-            ("mountain", ["mountain", "mountains", "mountain_peak", "mountain_range", "cliff", "canyon", "glacier", "snowy_mountain"]),
-            ("forest", ["forest", "woodland", "rainforest", "jungle", "grove"]),
-            ("coast", ["beach", "coast", "coastline", "seashore", "ocean", "sea", "seascape"]),
-            ("water", ["lake", "river", "waterfall", "pond", "lakefront", "wetland"]),
-            ("landscape", ["landscape", "valley", "grassland", "desert", "field", "hillside", "meadow", "countryside", "savanna"])
+            ("mountain", [
+                "mountain", "mountains", "mountain_peak", "mountain_range", "cliff", "canyon", "glacier",
+                "snowy_mountain", "hill", "hills", "ridge", "volcano", "alps", "peak", "summit",
+                "gorge", "ravine", "plateau", "badlands", "snow", "snowfield",
+            ]),
+            ("forest", [
+                "forest", "woodland", "rainforest", "jungle", "grove", "woods", "trees", "tree",
+                "bamboo", "pine", "autumn", "foliage", "park", "garden", "botanical_garden", "orchard", "trail",
+            ]),
+            ("coast", [
+                "beach", "coast", "coastline", "seashore", "ocean", "sea", "seascape", "shore",
+                "shoreline", "bay", "harbor", "harbour", "island", "pier", "lighthouse", "wave",
+                "waves", "sand_dune", "dune", "marina",
+            ]),
+            ("water", [
+                "lake", "river", "waterfall", "pond", "lakefront", "wetland", "stream", "creek",
+                "brook", "canal", "reservoir", "lagoon", "fjord", "marsh", "bridge", "dam",
+            ]),
+            ("landscape", [
+                "landscape", "valley", "grassland", "desert", "field", "hillside", "meadow",
+                "countryside", "savanna", "nature", "scenery", "vista", "horizon", "sunset", "sunrise",
+                "dusk", "twilight", "skyline", "cityscape", "village", "rural", "farmland", "pasture",
+                "terrace", "prairie", "tundra", "flower", "flowers", "blossom", "cherry_blossom",
+                "sunflower", "lavender", "rainbow", "night_sky", "starry_sky", "aurora",
+                "temple", "pagoda", "castle", "palace", "monument", "landmark", "architecture",
+            ]),
         ]
-        return labels.lazy.filter { $0.confidence >= 0.55 }.compactMap { label in
+        if let direct = labels.lazy.filter({ $0.confidence >= 0.40 }).compactMap({ label in
             categories.first(where: { $0.1.contains(label.name) })?.0
-        }.first
+        }).first {
+            return direct
+        }
+        let excluded: Set<String> = [
+            "people", "person", "portrait", "selfie", "face", "crowd",
+            "food", "dish", "meal", "drink", "beverage",
+            "document", "text", "receipt", "screenshot", "screen",
+            "pet", "dog", "cat", "indoor",
+        ]
+        let hasExcluded = labels.contains { excluded.contains($0.name) && $0.confidence >= 0.50 }
+        let hasOutdoor = labels.contains { $0.name == "outdoor" && $0.confidence >= 0.65 }
+        let skySignals: Set<String> = ["sky", "blue_sky", "cloudy", "cloud", "sunlight", "sunshine", "natural_light"]
+        let hasSky = labels.contains { skySignals.contains($0.name) && $0.confidence >= 0.55 }
+        if !hasExcluded && hasOutdoor && hasSky {
+            return "landscape"
+        }
+        return nil
     }
 
     func light(from labels: [SceneLabel], _ metrics: Metrics) -> String {
@@ -306,8 +343,8 @@ struct ImagePipeline {
                        hdr: traits.hdr, hdrGainMap: traits.hdrGainMap, raw: traits.raw)
         }
         guard let terrain else { return response("skip", "No confident landscape scene label") }
-        let needsReview = lighting == "dim" || lighting == "backlit" || before.darkPixels > 0.045
-            || (before.p95 < 0.76 && before.p50 < 0.43)
+        let needsReview = lighting == "dim" || lighting == "backlit" || lighting == "sunset"
+            || before.darkPixels > 0.045 || (before.p95 < 0.76 && before.p50 < 0.43)
         guard includeBalanced || needsReview else { return response("skip", "Tonal range already looks balanced") }
         let selectors = templates.filter {
             ($0.terrain.isEmpty || $0.terrain.contains(terrain)) && ($0.light.isEmpty || $0.light.contains(lighting))

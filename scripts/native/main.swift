@@ -1,7 +1,9 @@
 import AVFoundation
 import CoreImage
+import CoreLocation
 import Foundation
 import ImageIO
+import MapKit
 import Photos
 import SQLite3
 import UniformTypeIdentifiers
@@ -829,12 +831,16 @@ func archive(_ request: JSON) throws -> JSON {
         do { wechat = try sourceAppIDs(URL(fileURLWithPath: database)) }
         catch { sourceProblem = describe(error) }
     }
-    var groups: [String: [PHAsset]] = ["截图归档": [], "微信图片": []]
+    let includeScreenshots = (request["screenshots"] as? Bool) ?? true
+    let wechatAlbumTitle = (request["wechatAlbum"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "微信图片"
+    var groups: [String: [PHAsset]] = [:]
+    if includeScreenshots { groups["截图归档"] = [] }
+    if request["db"] != nil { groups[wechatAlbumTitle] = [] }
     for index in 0..<size {
         let item = selection.object(at: index)
-        if item.mediaSubtypes.contains(.photoScreenshot) { groups["截图归档"]?.append(item) }
+        if includeScreenshots && item.mediaSubtypes.contains(.photoScreenshot) { groups["截图归档"]?.append(item) }
         if let id = item.localIdentifier.split(separator: "/").first?.lowercased(), wechat.contains(id) {
-            groups["微信图片"]?.append(item)
+            groups[wechatAlbumTitle]?.append(item)
         }
     }
     var summary = [JSON]()
@@ -910,6 +916,296 @@ func incremental(_ request: JSON) throws -> JSON {
     return ["cursor": encoded, "changed": filterEligibleIncrementalIDs(changed.sorted()), "removed": removed.sorted()]
 }
 
+struct GeoPlace: Codable {
+    let city: String
+    let context: String
+    let full: String
+}
+
+func normalizePlaceName(_ raw: String) -> String {
+    var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.hasSuffix("特别行政区"), text.count > 5 {
+        text = String(text.dropLast(5))
+    } else if text.hasSuffix("市"), text.count >= 3 {
+        text = String(text.dropLast(1))
+    }
+    return text
+}
+
+func gridKey(for location: CLLocation) -> String {
+    let lat = (location.coordinate.latitude * 50.0).rounded() / 50.0
+    let lon = (location.coordinate.longitude * 50.0).rounded() / 50.0
+    return String(format: "%.2f,%.2f", lat, lon)
+}
+
+func reverseGeocode(_ location: CLLocation) -> GeoPlace? {
+    let locale = Locale(identifier: "zh_CN")
+    if #available(macOS 26.0, *) {
+        guard let req = MKReverseGeocodingRequest(location: location) else { return nil }
+        req.preferredLocale = locale
+        var done = false
+        var place: GeoPlace?
+        Task {
+            do {
+                let items = try await req.mapItems
+                if let item = items.first {
+                    let rep = item.addressRepresentations
+                    let rawCity = rep?.cityName ?? item.name ?? ""
+                    let context = rep?.cityWithContext(.full) ?? rep?.cityWithContext ?? rawCity
+                    let full = rep?.fullAddress(includingRegion: true, singleLine: true) ?? context
+                    let city = normalizePlaceName(rawCity.isEmpty ? (context.split(separator: ",").first.map(String.init) ?? "") : rawCity)
+                    if !city.isEmpty || !full.isEmpty {
+                        let resolved = GeoPlace(city: city, context: context, full: full)
+                        DispatchQueue.main.async { place = resolved; done = true }
+                        return
+                    }
+                }
+            } catch {}
+            DispatchQueue.main.async { done = true }
+        }
+        _ = wait(12) { done }
+        return place
+    } else {
+        let geocoder = CLGeocoder()
+        var done = false
+        var place: GeoPlace?
+        geocoder.reverseGeocodeLocation(location, preferredLocale: locale) { placemarks, _ in
+            var resolved: GeoPlace?
+            if let pm = placemarks?.first {
+                let rawCity = pm.locality ?? pm.subAdministrativeArea ?? pm.administrativeArea ?? pm.name ?? ""
+                let parts = [pm.country, pm.administrativeArea, pm.subAdministrativeArea, pm.locality, pm.subLocality, pm.name]
+                    .compactMap { $0 }.filter { !$0.isEmpty }
+                let context = [pm.locality, pm.administrativeArea, pm.country].compactMap { $0 }.joined(separator: ", ")
+                let city = normalizePlaceName(rawCity)
+                if !city.isEmpty || !parts.isEmpty {
+                    resolved = GeoPlace(city: city, context: context, full: parts.joined(separator: " "))
+                }
+            }
+            DispatchQueue.main.async { place = resolved; done = true }
+        }
+        _ = wait(12) { done }
+        return place
+    }
+}
+
+func folder(_ name: String) throws -> PHCollectionList? {
+    let options = PHFetchOptions()
+    options.predicate = NSPredicate(format: "localizedTitle == %@", name)
+    let result = PHCollectionList.fetchCollectionLists(with: .folder, subtype: .regularFolder, options: options)
+    guard result.count <= 1 else { throw FlowError("Several Photos folders have the same name: \(name)") }
+    return result.firstObject
+}
+
+func loadGeoCache(_ url: URL) -> [String: GeoPlace] {
+    guard let data = try? Data(contentsOf: url),
+          let decoded = try? JSONDecoder().decode([String: GeoPlace].self, from: data) else {
+        return [:]
+    }
+    return decoded
+}
+
+func saveGeoCache(_ cache: [String: GeoPlace], to url: URL) {
+    if let data = try? JSONEncoder().encode(cache) {
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
+func trips(_ request: JSON) throws -> JSON {
+    let opts = PHFetchOptions()
+    opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+    let includeVideos = request["includeVideos"] as? Bool == true
+    let includeScreenshots = request["includeScreenshots"] as? Bool == true
+    var filters = [NSPredicate]()
+    if includeVideos {
+        filters.append(NSPredicate(format: "mediaType == %d OR mediaType == %d",
+                                   PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue))
+    } else {
+        filters.append(NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue))
+    }
+    if let fromTS = request["fromTimestamp"] as? Double {
+        filters.append(NSPredicate(format: "creationDate >= %@", Date(timeIntervalSince1970: fromTS) as NSDate))
+    } else if let days = request["days"] as? Int {
+        let start = Date().addingTimeInterval(Double(-days) * 86_400)
+        filters.append(NSPredicate(format: "creationDate >= %@", start as NSDate))
+    }
+    if let toTS = request["toTimestamp"] as? Double {
+        filters.append(NSPredicate(format: "creationDate <= %@", Date(timeIntervalSince1970: toTS) as NSDate))
+    }
+    opts.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: filters)
+    let selection = PHAsset.fetchAssets(with: opts)
+    let limit = request["limit"] as? Int ?? 1000
+    let targetPlaces = ((request["places"] as? [String]) ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    let excludePlaces = ((request["excludePlaces"] as? [String]) ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    let minPhotos = request["minPhotos"] as? Int ?? (targetPlaces.isEmpty ? 3 : 1)
+    let folderName = (request["folder"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    let cacheURL = (request["cachePath"] as? String).map { URL(fileURLWithPath: $0) }
+    var cache = cacheURL.map(loadGeoCache) ?? [:]
+    var cacheDirty = false
+
+    struct Candidate {
+        let asset: PHAsset
+        let key: String
+        let location: CLLocation
+        let year: Int
+        let month: Int
+    }
+
+    let calendar = Calendar.current
+    var candidates = [Candidate]()
+    var scanned = 0
+    var withoutLocation = 0
+    var skippedScreenshots = 0
+    var skippedManaged = 0
+    var cellOrder = [String]()
+    var cellSampleLocation = [String: CLLocation]()
+
+    for index in 0..<selection.count {
+        if scanned >= limit { break }
+        let item = selection.object(at: index)
+        if !includeScreenshots && item.mediaSubtypes.contains(.photoScreenshot) {
+            skippedScreenshots += 1
+            continue
+        }
+        if item.mediaType == .image, let res = originalPhoto(item), isManagedPreviewName(resourceFilename(res)) {
+            skippedManaged += 1
+            continue
+        }
+        scanned += 1
+        guard let location = item.location, let created = item.creationDate else {
+            withoutLocation += 1
+            continue
+        }
+        let key = gridKey(for: location)
+        if cellSampleLocation[key] == nil {
+            cellSampleLocation[key] = location
+            cellOrder.append(key)
+        }
+        let comps = calendar.dateComponents([.year, .month], from: created)
+        guard let year = comps.year, let month = comps.month else { continue }
+        candidates.append(Candidate(asset: item, key: key, location: location, year: year, month: month))
+    }
+
+    var cachedCells = 0
+    var geocodedCells = 0
+    var failedCells = 0
+    for key in cellOrder {
+        if cache[key] != nil {
+            cachedCells += 1
+            continue
+        }
+        guard let loc = cellSampleLocation[key] else { continue }
+        if geocodedCells > 0 {
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+        if let place = reverseGeocode(loc) {
+            cache[key] = place
+            cacheDirty = true
+            geocodedCells += 1
+        } else {
+            failedCells += 1
+        }
+    }
+    if cacheDirty, let cacheURL {
+        saveGeoCache(cache, to: cacheURL)
+    }
+
+    struct GroupKey: Hashable {
+        let year: Int
+        let month: Int
+        let place: String
+        var albumTitle: String { "\(year).\(month)·\(place)" }
+    }
+
+    var grouped = [GroupKey: [PHAsset]]()
+    for item in candidates {
+        guard let geo = cache[item.key] else { continue }
+        let haystack = "\(geo.city) \(geo.context) \(geo.full)".lowercased()
+        if excludePlaces.contains(where: { haystack.contains($0.lowercased()) }) { continue }
+        let matchedPlace: String?
+        if targetPlaces.isEmpty {
+            matchedPlace = geo.city.isEmpty ? nil : geo.city
+        } else {
+            if let hit = targetPlaces.first(where: { haystack.contains($0.lowercased()) }) {
+                matchedPlace = normalizePlaceName(hit)
+            } else {
+                matchedPlace = nil
+            }
+        }
+        guard let placeLabel = matchedPlace, !placeLabel.isEmpty else { continue }
+        let gk = GroupKey(year: item.year, month: item.month, place: placeLabel)
+        grouped[gk, default: []].append(item.asset)
+    }
+
+    let sortedGroups = grouped
+        .filter { $0.value.count >= minPhotos }
+        .sorted {
+            if $0.key.year != $1.key.year { return $0.key.year < $1.key.year }
+            if $0.key.month != $1.key.month { return $0.key.month < $1.key.month }
+            return $0.key.place < $1.key.place
+        }
+
+    var summary = [JSON]()
+    var operations = [(String, PHAssetCollection?, [PHAsset])]()
+    for (gk, assets) in sortedGroups {
+        let title = gk.albumTitle
+        let existingAlbum = try album(title)
+        let existingIDs = memberIDs(existingAlbum)
+        let toAdd = assets.filter { !existingIDs.contains($0.localIdentifier) }
+        summary.append([
+            "album": title,
+            "year": gk.year,
+            "month": gk.month,
+            "place": gk.place,
+            "matched": assets.count,
+            "toAdd": toAdd.count,
+        ])
+        if existingAlbum == nil || !toAdd.isEmpty {
+            operations.append((title, existingAlbum, toAdd))
+        }
+    }
+
+    let commit = request["commit"] as? Bool == true
+    if commit, !operations.isEmpty {
+        let existingFolder = try folderName.flatMap { try folder($0) }
+        try changes {
+            var newAlbums = [PHObjectPlaceholder]()
+            for (title, existingAlbum, additions) in operations {
+                if let existingAlbum {
+                    if !additions.isEmpty {
+                        PHAssetCollectionChangeRequest(for: existingAlbum)?.addAssets(additions as NSArray)
+                    }
+                } else {
+                    let createReq = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: title)
+                    if !additions.isEmpty {
+                        createReq.addAssets(additions as NSArray)
+                    }
+                    newAlbums.append(createReq.placeholderForCreatedAssetCollection)
+                }
+            }
+            if let folderName, !newAlbums.isEmpty {
+                let folderReq = existingFolder.flatMap { PHCollectionListChangeRequest(for: $0) }
+                    ?? PHCollectionListChangeRequest.creationRequestForCollectionList(withTitle: folderName)
+                folderReq.addChildCollections(newAlbums as NSArray)
+            }
+        }
+    }
+
+    var result: JSON = [
+        "scanned": scanned,
+        "withLocation": candidates.count,
+        "withoutLocation": withoutLocation,
+        "skippedScreenshots": skippedScreenshots,
+        "skippedManagedPreviews": skippedManaged,
+        "cachedCells": cachedCells,
+        "geocodedCells": geocodedCells,
+        "failedCells": failedCells,
+        "groups": summary,
+        "committed": commit,
+    ]
+    if let folderName { result["folder"] = folderName }
+    return result
+}
+
 func dispatch(_ request: JSON, scratch: URL) throws -> JSON {
     let action = try string(request, "action")
     switch action {
@@ -922,6 +1218,7 @@ func dispatch(_ request: JSON, scratch: URL) throws -> JSON {
     case "incremental": return try incremental(request)
     case "photos": return try plan(request, files: false)
     case "archive": return try archive(request)
+    case "trips": return try trips(request)
     case "publish": return try publish(request)
     case "review": return try review(request)
     case "apply": return apply(request, scratch: scratch)
