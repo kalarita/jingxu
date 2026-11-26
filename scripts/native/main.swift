@@ -185,12 +185,26 @@ func photoImage(_ item: PHAsset, network: Bool) throws -> (Data, CGImageProperty
 }
 
 func plan(_ request: JSON, files: Bool) throws -> JSON {
+    if request["action"] as? String == "validate-params" {
+        let params = try decode(Parameters.self, request["parameters"])
+        try params.validated()
+        return ["valid": true, "parameters": try json(params)]
+    }
     let templates = try decode([Template].self, request["templates"])
     for template in templates { try template.validated() }
     guard Set(templates.map(\.id)).count == templates.count else { throw FlowError("Duplicate template IDs") }
     if request["action"] as? String == "validate" {
         return ["templates": templates.map(\.id)]
     }
+    let customParams: Parameters?
+    if let rawParams = request["parameters"] {
+        let decoded = try decode(Parameters.self, rawParams)
+        try decoded.validated()
+        customParams = decoded
+    } else {
+        customParams = nil
+    }
+    let recipeName = request["recipe"] as? String
     let dir = URL(fileURLWithPath: try string(request, "previewDir"), isDirectory: true)
     let pipeline = ImagePipeline()
     let balanced = request["includeBalanced"] as? Bool == true
@@ -212,8 +226,11 @@ func plan(_ request: JSON, files: Bool) throws -> JSON {
         do {
             let (image, traits) = try read()
             let path = dir.appendingPathComponent("\(UUID().uuidString.lowercased()).jpg")
-            let outcome = try pipeline.analyze(image, traits: traits, templates: templates,
-                                               includeBalanced: balanced, forceLandscape: forceLandscape, preview: path)
+            let outcome = try pipeline.analyze(
+                image, traits: traits, templates: templates,
+                customParameters: customParams, recipeName: recipeName,
+                includeBalanced: balanced, forceLandscape: forceLandscape, preview: path
+            )
             metadata["analysis"] = try json(outcome)
         } catch {
             metadata["analysis"] = ["decision": "error", "reason": describe(error)]
@@ -270,10 +287,115 @@ func reviewAlbums() throws -> (PHAssetCollection?, PHAssetCollection?, PHAssetCo
     (try album(pendingTitle), try album(approvedTitle), try album(redoTitle))
 }
 
+let systemKeywordPrefix = "jx:"
+let systemCaptionPrefix = "[景序]"
+
+func extractUserNote(from rawCaption: String) -> String {
+    let kept = rawCaption
+        .components(separatedBy: .newlines)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty && !$0.hasPrefix(systemCaptionPrefix) }
+    return kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func readPhotoAnnotations(_ url: URL, uuids: Set<String>) throws -> [String: (keywords: [String], caption: String)] {
+    guard !uuids.isEmpty else { return [:] }
+    var db: OpaquePointer?
+    defer { sqlite3_close(db) }
+    guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+        throw FlowError("Could not read Photos annotations database")
+    }
+    sqlite3_busy_timeout(db, 1500)
+    var out = [String: (keywords: [String], caption: String)]()
+
+    // 1. Read captions from ZASSET -> ZADDITIONALASSETATTRIBUTES -> ZASSETDESCRIPTION
+    let capSQL = """
+    SELECT lower(p.ZUUID), coalesce(d.ZLONGDESCRIPTION, '')
+    FROM ZASSET p
+    JOIN ZADDITIONALASSETATTRIBUTES a ON a.ZASSET = p.Z_PK
+    LEFT JOIN ZASSETDESCRIPTION d ON d.Z_PK = a.ZASSETDESCRIPTION
+    WHERE coalesce(d.ZLONGDESCRIPTION, '') != ''
+    """
+    var capStmt: OpaquePointer?
+    defer { sqlite3_finalize(capStmt) }
+    if sqlite3_prepare_v2(db, capSQL, -1, &capStmt, nil) == SQLITE_OK, let capStmt {
+        while sqlite3_step(capStmt) == SQLITE_ROW {
+            guard let uPtr = sqlite3_column_text(capStmt, 0),
+                  let dPtr = sqlite3_column_text(capStmt, 1) else { continue }
+            let uuid = String(cString: uPtr)
+            guard uuids.contains(uuid) else { continue }
+            let desc = String(cString: dPtr)
+            var entry = out[uuid] ?? (keywords: [], caption: "")
+            entry.caption = desc
+            out[uuid] = entry
+        }
+    }
+
+    // 2. Dynamically discover Core Data keyword join table (Z_<N>KEYWORDS) across macOS versions
+    var joinTable: String?
+    var attrCol: String?
+    var kwCol: String?
+    var tblStmt: OpaquePointer?
+    defer { sqlite3_finalize(tblStmt) }
+    if sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Z_%KEYWORDS'", -1, &tblStmt, nil) == SQLITE_OK, let tblStmt {
+        while sqlite3_step(tblStmt) == SQLITE_ROW {
+            if let nPtr = sqlite3_column_text(tblStmt, 0) {
+                let candidate = String(cString: nPtr)
+                if candidate.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) {
+                    joinTable = candidate
+                    break
+                }
+            }
+        }
+    }
+    if let joinTable {
+        var pragmaStmt: OpaquePointer?
+        defer { sqlite3_finalize(pragmaStmt) }
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(\(joinTable))", -1, &pragmaStmt, nil) == SQLITE_OK, let pragmaStmt {
+            while sqlite3_step(pragmaStmt) == SQLITE_ROW {
+                if let cPtr = sqlite3_column_text(pragmaStmt, 1) {
+                    let col = String(cString: cPtr)
+                    if col.hasSuffix("ASSETATTRIBUTES") { attrCol = col }
+                    else if col.hasSuffix("KEYWORDS") { kwCol = col }
+                }
+            }
+        }
+    }
+    if let joinTable, let attrCol, let kwCol {
+        let kwSQL = """
+        SELECT lower(p.ZUUID), k.ZTITLE
+        FROM ZASSET p
+        JOIN ZADDITIONALASSETATTRIBUTES a ON a.ZASSET = p.Z_PK
+        JOIN \(joinTable) j ON j.\(attrCol) = a.Z_PK
+        JOIN ZKEYWORD k ON k.Z_PK = j.\(kwCol)
+        WHERE coalesce(k.ZTITLE, '') != ''
+        """
+        var kwStmt: OpaquePointer?
+        defer { sqlite3_finalize(kwStmt) }
+        if sqlite3_prepare_v2(db, kwSQL, -1, &kwStmt, nil) == SQLITE_OK, let kwStmt {
+            while sqlite3_step(kwStmt) == SQLITE_ROW {
+                guard let uPtr = sqlite3_column_text(kwStmt, 0),
+                      let tPtr = sqlite3_column_text(kwStmt, 1) else { continue }
+                let uuid = String(cString: uPtr)
+                guard uuids.contains(uuid) else { continue }
+                let title = String(cString: tPtr).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty else { continue }
+                var entry = out[uuid] ?? (keywords: [], caption: "")
+                if !entry.keywords.contains(title) {
+                    entry.keywords.append(title)
+                }
+                out[uuid] = entry
+            }
+        }
+    }
+    return out
+}
+
 func publish(_ request: JSON) throws -> JSON {
     let items = (request["items"] as? [JSON]) ?? []
     guard !items.isEmpty else { return ["items": []] }
     let (pending, approved, redo) = try reviewAlbums()
+    let pendingIDs = memberIDs(pending)
     var found = [String: PHAsset]()
     let expected = Set(items.compactMap { $0["filename"] as? String })
     let reviewAssets = collectionAssets(pending) + collectionAssets(approved) + collectionAssets(redo)
@@ -289,10 +411,17 @@ func publish(_ request: JSON) throws -> JSON {
         }
     }
     var result = [JSON]()
-    var newItems = [(String, String, URL)]()
+    var newItems = [(key: String, filename: String, url: URL, original: PHAsset?)]()
+    var originalsToAdd = [PHAsset]()
+    var queuedOriginalIDs = Set<String>()
     for item in items {
         let key = try string(item, "key")
         let filename = try string(item, "filename")
+        let origAsset = (item["originalID"] as? String).flatMap { asset($0) }
+        if let origAsset, !pendingIDs.contains(origAsset.localIdentifier), !queuedOriginalIDs.contains(origAsset.localIdentifier) {
+            originalsToAdd.append(origAsset)
+            queuedOriginalIDs.insert(origAsset.localIdentifier)
+        }
         guard isManagedPreviewName(filename), filename.hasSuffix(".jpg") else { throw FlowError("Invalid preview filename") }
         if let known = item["previewID"] as? String {
             guard let existing = asset(known), managedName(existing, expected: filename) else {
@@ -304,41 +433,112 @@ func publish(_ request: JSON) throws -> JSON {
         } else {
             let url = URL(fileURLWithPath: try string(item, "path"))
             guard FileManager.default.isReadableFile(atPath: url.path) else { throw FlowError("Local preview file is missing") }
-            newItems.append((key, filename, url))
+            newItems.append((key: key, filename: filename, url: url, original: origAsset))
         }
     }
-    if !newItems.isEmpty {
+    if !newItems.isEmpty || !originalsToAdd.isEmpty {
         try changes {
             let queue = pending.flatMap { PHAssetCollectionChangeRequest(for: $0) }
                 ?? PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: pendingTitle)
             if approved == nil { _ = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: approvedTitle) }
             if redo == nil { _ = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: redoTitle) }
-            for (key, filename, url) in newItems {
+            if !originalsToAdd.isEmpty {
+                queue.addAssets(originalsToAdd as NSArray)
+            }
+            for entry in newItems {
                 let importer = PHAssetCreationRequest.forAsset()
+                if let origDate = entry.original?.creationDate {
+                    importer.creationDate = origDate.addingTimeInterval(1.0)
+                }
                 let options = PHAssetResourceCreationOptions()
-                options.originalFilename = filename
-                importer.addResource(with: .photo, fileURL: url, options: options)
+                options.originalFilename = entry.filename
+                importer.addResource(with: .photo, fileURL: entry.url, options: options)
                 if let preview = importer.placeholderForCreatedAsset {
                     queue.addAssets([preview] as NSArray)
-                    result.append(["key": key, "previewID": preview.localIdentifier])
+                    result.append(["key": entry.key, "previewID": preview.localIdentifier])
                 }
             }
         }
     }
-    return ["items": result, "albums": [pendingTitle, approvedTitle, redoTitle]]
+    return ["items": result, "albums": [pendingTitle, approvedTitle, redoTitle], "pairedOriginalsAdded": originalsToAdd.count]
 }
 
 func review(_ request: JSON) throws -> JSON {
-    let (_, approved, redo) = try reviewAlbums()
+    let (pending, approved, redo) = try reviewAlbums()
+    let pendingAssetIDs = memberIDs(pending)
     let approvedAssetIDs = memberIDs(approved)
     let redoAssetIDs = memberIDs(redo)
-    let ids = request["previewIDs"] as? [String] ?? []
-    let result: [JSON] = ids.map { id in
+    let syncPending = (request["syncPending"] as? Bool) ?? true
+
+    var pairs = [(previewID: String, originalID: String?)]()
+    if let itemDicts = request["items"] as? [JSON] {
+        for entry in itemDicts {
+            if let pid = entry["previewID"] as? String {
+                pairs.append((previewID: pid, originalID: entry["originalID"] as? String))
+            }
+        }
+    } else {
+        for pid in (request["previewIDs"] as? [String] ?? []) {
+            pairs.append((previewID: pid, originalID: nil))
+        }
+    }
+
+    let uuidSet = Set(pairs.compactMap { $0.previewID.split(separator: "/").first?.lowercased() })
+    var annotations = [String: (keywords: [String], caption: String)]()
+    var annotationWarning: String?
+    if let db = request["db"] as? String {
+        do { annotations = try readPhotoAnnotations(URL(fileURLWithPath: db), uuids: uuidSet) }
+        catch { annotationWarning = describe(error) }
+    }
+
+    var toRemoveFromPending = [PHAsset]()
+    var seenRemovalIDs = Set<String>()
+    var result = [JSON]()
+    for pair in pairs {
+        let id = pair.previewID
         let yes = approvedAssetIDs.contains(id)
         let no = redoAssetIDs.contains(id)
-        return ["previewID": id, "decision": yes && no ? "conflict" : no ? "redo" : yes ? "approved" : "pending"]
+        let decision = yes && no ? "conflict" : no ? "redo" : yes ? "approved" : "pending"
+        let uuid = id.split(separator: "/").first?.lowercased() ?? ""
+        let rawAnn = annotations[uuid]
+        let allKW = rawAnn?.keywords ?? []
+        let sysKW = allKW.filter { $0.hasPrefix(systemKeywordPrefix) }
+        let userKW = allKW.filter { !$0.hasPrefix(systemKeywordPrefix) }
+        let userNote = rawAnn.map { extractUserNote(from: $0.caption) } ?? ""
+        let needsLLM = (decision == "redo") && (!userKW.isEmpty || !userNote.isEmpty)
+
+        let row: JSON = [
+            "previewID": id,
+            "decision": decision,
+            "systemKeywords": sysKW,
+            "userKeywords": userKW,
+            "userNote": userNote,
+            "needsLLM": needsLLM,
+        ]
+        if syncPending && (decision == "approved" || decision == "redo") {
+            if pendingAssetIDs.contains(id), !seenRemovalIDs.contains(id), let pAsset = asset(id) {
+                toRemoveFromPending.append(pAsset)
+                seenRemovalIDs.insert(id)
+            }
+            if let oid = pair.originalID, pendingAssetIDs.contains(oid), !seenRemovalIDs.contains(oid), let oAsset = asset(oid) {
+                toRemoveFromPending.append(oAsset)
+                seenRemovalIDs.insert(oid)
+            }
+        }
+        result.append(row)
     }
-    return ["items": result]
+
+    var removedFromPending = 0
+    if let pending, !toRemoveFromPending.isEmpty {
+        try changes {
+            PHAssetCollectionChangeRequest(for: pending)?.removeAssets(toRemoveFromPending as NSArray)
+        }
+        removedFromPending = toRemoveFromPending.count
+    }
+
+    var out: JSON = ["items": result, "removedFromPending": removedFromPending]
+    if let annotationWarning { out["annotationWarning"] = annotationWarning }
+    return out
 }
 
 func editingInput(_ item: PHAsset, network: Bool) throws -> PHContentEditingInput {
@@ -417,11 +617,11 @@ func imageProperties(at url: URL) -> [String: Any] {
     return props
 }
 
-func checked(_ before: CIImage, after: CIImage, pipeline: ImagePipeline, cap: Double) throws {
+func checked(_ before: CIImage, after: CIImage, pipeline: ImagePipeline, cap: Double, darkCap: Double = 0.01) throws {
     let initial = try pipeline.metrics(before)
     let next = try pipeline.metrics(after)
     guard next.clippedHighlights <= initial.clippedHighlights + cap,
-          next.darkPixels <= initial.darkPixels + 0.01 else {
+          next.darkPixels <= initial.darkPixels + darkCap else {
         throw FlowError("Full-resolution render failed the tonal checks; generate a new preview")
     }
 }
@@ -634,8 +834,11 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
     guard !requestHDR || requestHDRGainMap else {
         throw FlowError("Non-gain-map HDR photos are preview-only")
     }
-    let cap = request["clippingCap"] as? Double ?? 0
-    guard (0...0.006).contains(cap) else { throw FlowError("Invalid clipping limit") }
+    let isCustomRecipe = (request["recipe"] as? String) != nil
+    let rawCap = request["clippingCap"] as? Double ?? 0
+    guard (0...0.05).contains(rawCap) else { throw FlowError("Invalid clipping limit") }
+    let cap = isCustomRecipe ? max(rawCap, 0.02) : rawCap
+    let darkCap = isCustomRecipe ? 0.035 : 0.01
     let input = try editingInput(original, network: network)
     let output = PHContentEditingOutput(contentEditingInput: input)
     let pipeline = ImagePipeline()
@@ -656,7 +859,7 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
         }
         guard let live = PHLivePhotoEditingContext(livePhotoEditingInput: input) else { throw FlowError("Live Photo context unavailable") }
         try rejectHDRMovie(original, network: network, scratch: scratch)
-        try checked(live.fullSizeImage, after: pipeline.render(live.fullSizeImage, parameters), pipeline: pipeline, cap: cap)
+        try checked(live.fullSizeImage, after: pipeline.render(live.fullSizeImage, parameters), pipeline: pipeline, cap: cap, darkCap: darkCap)
         live.frameProcessor = { frame, _ in pipeline.render(frame.image, parameters) }
         var result: Result<Void, Error>?
         live.saveLivePhoto(to: output, options: nil) { ok, error in
@@ -700,7 +903,7 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
         guard !traits.hdr || traits.hdrGainMap else { throw FlowError("Non-gain-map HDR photos are preview-only") }
         let before = try pipeline.read(url)
         let rendered = pipeline.render(before, parameters)
-        try checked(before, after: rendered, pipeline: pipeline, cap: cap)
+        try checked(before, after: rendered, pipeline: pipeline, cap: cap, darkCap: darkCap)
         var props = imageProperties(at: url)
         props[kCGImagePropertyOrientation as String] = 1
         let renderedWithProps = rendered.settingProperties(props)
@@ -734,10 +937,15 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
           let latestPreview = asset(previewID), version(latestPreview) == version(preview) else {
         throw FlowError("Review changed during rendering; check the approval albums")
     }
-    let removePending = memberIDs(pending).contains(previewID)
+    let pendingIDs = memberIDs(pending)
+    var toRemovePending = [PHAsset]()
+    if pendingIDs.contains(previewID) { toRemovePending.append(preview) }
+    if !isShared && pendingIDs.contains(latest.localIdentifier) { toRemovePending.append(latest) }
     try changes {
         PHAssetChangeRequest(for: latest).contentEditingOutput = output
-        if removePending, let pending { PHAssetCollectionChangeRequest(for: pending)?.removeAssets([preview] as NSArray) }
+        if !toRemovePending.isEmpty, let pending {
+            PHAssetCollectionChangeRequest(for: pending)?.removeAssets(toRemovePending as NSArray)
+        }
     }
     committed = true
     var response: JSON = [
@@ -778,17 +986,35 @@ func revert(_ request: JSON) throws -> JSON {
 
 func cleanup(_ request: JSON) throws -> JSON {
     let items = (request["items"] as? [JSON]) ?? []
-    var assets = [PHAsset]()
+    let pending = try album(pendingTitle)
+    let pendingIDs = memberIDs(pending)
+    var previewsToDelete = [PHAsset]()
+    var originalsToUnlink = [PHAsset]()
+    var seenUnlink = Set<String>()
     for row in items {
         let id = try string(row, "previewID")
         let filename = try string(row, "filename")
         if let preview = asset(id) {
             guard managedName(preview, expected: filename) else { throw FlowError("Refused to remove a photo not generated by this job") }
-            assets.append(preview)
+            previewsToDelete.append(preview)
+        }
+        // Only unlink paired originals from Pending album; NEVER delete originals!
+        if let origID = row["originalID"] as? String, pendingIDs.contains(origID), !seenUnlink.contains(origID), let orig = asset(origID) {
+            originalsToUnlink.append(orig)
+            seenUnlink.insert(origID)
         }
     }
-    if !assets.isEmpty { try changes { PHAssetChangeRequest.deleteAssets(assets as NSArray) } }
-    return ["removed": assets.count]
+    if !previewsToDelete.isEmpty || !originalsToUnlink.isEmpty {
+        try changes {
+            if !originalsToUnlink.isEmpty, let pending {
+                PHAssetCollectionChangeRequest(for: pending)?.removeAssets(originalsToUnlink as NSArray)
+            }
+            if !previewsToDelete.isEmpty {
+                PHAssetChangeRequest.deleteAssets(previewsToDelete as NSArray)
+            }
+        }
+    }
+    return ["removed": previewsToDelete.count, "unlinkedOriginals": originalsToUnlink.count]
 }
 
 func sourceAppIDs(_ url: URL) throws -> Set<String> {
@@ -1209,7 +1435,7 @@ func trips(_ request: JSON) throws -> JSON {
 func dispatch(_ request: JSON, scratch: URL) throws -> JSON {
     let action = try string(request, "action")
     switch action {
-    case "file", "validate": return try plan(request, files: true)
+    case "file", "validate", "validate-params": return try plan(request, files: true)
     default: try photoAccess()
     }
     switch action {

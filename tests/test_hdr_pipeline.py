@@ -62,6 +62,10 @@ func inspect(url: URL) -> [String: Any] {
         info["isoGainMap"] = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil
         if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any] {
             info["profileName"] = props[kCGImagePropertyProfileName as String] ?? "none"
+            if let iptc = props[kCGImagePropertyIPTCDictionary as String] as? [String: Any] {
+                info["iptcKeywords"] = iptc[kCGImagePropertyIPTCKeywords as String] ?? []
+                info["iptcCaption"] = iptc[kCGImagePropertyIPTCCaptionAbstract as String] ?? ""
+            }
         }
     }
     if let hdr = CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: true]) {
@@ -126,11 +130,30 @@ def main():
         assert hdr_preview_info["profileName"] == "Display P3", f"HDR preview lost Display P3: {hdr_preview_info}"
         assert hdr_preview_info["ciAuxGainMap"] is True, f"HDR preview lost Gain Map: {hdr_preview_info}"
         assert hdr_preview_info["hdrHeadroom"] > 1.5, f"HDR preview headroom too low: {hdr_preview_info}"
+        assert any(k.startswith("jx:") for k in hdr_preview_info.get("iptcKeywords", [])), f"Missing jx: IPTC keywords: {hdr_preview_info}"
+        assert hdr_preview_info.get("iptcCaption", "").startswith("[景序]"), f"Missing [景序] caption: {hdr_preview_info}"
+
+        # Also test explicit iPhone-slider --params-file + --save-recipe on HDR input
+        params_file = tmp / "iphone_params.json"
+        params_file.write_text(json.dumps({
+            "exposure": 10, "brilliance": 15, "highlights": -20, "shadows": 15,
+            "contrast": 8, "blackPoint": 5, "vibrance": 12, "warmth": 8, "definition": 10, "sharpness": 8,
+        }), encoding="utf-8")
+        custom_out = json.loads(run([
+            photo_cmd, "plan", "--params-file", str(params_file),
+            "--save-recipe", "test-warm-hdr", "--recipe-title", "暖调HDR测试",
+            str(hdr_in),
+        ], env=env))
+        custom_item = custom_out["items"][0]
+        assert custom_item["decision"] == "preview" and custom_item["recipe"] == "test-warm-hdr", custom_item
+        custom_info = json.loads(run([str(helper_bin), "inspect", custom_item["preview"]]))
+        assert custom_info["profileName"] == "Display P3" and custom_info["ciAuxGainMap"] is True and custom_info["hdrHeadroom"] > 1.5, custom_info
+        assert "jx:方案=test-warm-hdr" in custom_info.get("iptcKeywords", []), custom_info
 
         print(
             f"End-to-end HDR pipeline passed: SDR={sdr_preview_info['profileName']}, "
             f"HDR={hdr_preview_info['profileName']} headroom={hdr_preview_info['hdrHeadroom']:.2f} "
-            f"(isoGainMap={hdr_preview_info['isoGainMap']})"
+            f"(isoGainMap={hdr_preview_info['isoGainMap']}, customHeadroom={custom_info['hdrHeadroom']:.2f}, jxKeywords=OK)"
         )
 
 

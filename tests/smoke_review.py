@@ -65,9 +65,23 @@ with tempfile.TemporaryDirectory(prefix="jingxu-state-check-") as temp:
     def native(action, **data):
         calls.append((action, data))
         if action == "publish":
-            return {"items": [{"key": row_hdr_gm["key"], "previewID": "generated-preview"}]}
+            assert data["items"][0]["originalID"] == "original-hdr-gm"
+            return {"items": [{"key": row_hdr_gm["key"], "previewID": "generated-preview"}], "pairedOriginalsAdded": 1}
         if action == "review":
-            return {"items": [{"previewID": "generated-preview", "decision": decision}]}
+            pid = data["items"][0]["previewID"] if "items" in data else data["previewIDs"][0]
+            return {
+                "items": [{
+                    "previewID": pid,
+                    "decision": decision,
+                    "systemKeywords": ["jx:预览", "jx:曝光+12"],
+                    "userKeywords": ["偏暖一点"] if decision == "redo" else [],
+                    "userNote": "天空压暗" if decision == "redo" else "",
+                    "needsLLM": decision == "redo",
+                }],
+                "removedFromPending": 2 if decision in {"approved", "redo"} else 0,
+            }
+        if action == "validate-params":
+            return {"valid": True, "parameters": data["parameters"]}
         if action == "apply":
             assert data["items"][0]["version"] == "current"
             assert data["items"][0]["hdr"] is True
@@ -242,7 +256,10 @@ with tempfile.TemporaryDirectory(prefix="jingxu-state-check-") as temp:
         if action == "publish":
             return {"items": [{"key": data["items"][0]["key"], "previewID": "shared-preview-id"}]}
         if action == "review":
-            return {"items": [{"previewID": "shared-preview-id", "decision": "approved"}]}
+            pid = data["items"][0]["previewID"] if "items" in data else data["previewIDs"][0]
+            return {"items": [{"previewID": pid, "decision": "approved", "systemKeywords": [], "userKeywords": [], "userNote": "", "needsLLM": False}], "removedFromPending": 1}
+        if action == "validate-params":
+            return {"valid": True, "parameters": data["parameters"]}
         if action == "apply":
             shared_state["attempt"] += 1
             item = data["items"][0]
@@ -329,4 +346,32 @@ with tempfile.TemporaryDirectory(prefix="jingxu-state-check-") as temp:
     assert "fromTimestamp" in last_photos_payload and "toTimestamp" in last_photos_payload
     assert last_photos_payload["cachePath"].endswith("geocode-cache.json")
 
-    print("All smoke tests passed (HDR Gain Map, RAW blocking, Shared Album, WeChat-only archive, Trips by place/month, replan >12, incremental, templates, jobs/prune)")
+    # LLM iPhone-slider recipe save / list / show / replan --params-file --save-recipe / reuse --recipe / remove
+    params_path = Path(temp) / "llm-params.json"
+    workflow.write_json(params_path, {
+        "exposure": 12, "brilliance": 18, "highlights": -25, "shadows": 20, "warmth": 10, "definition": 12,
+    })
+    replan_llm = workflow.replan_command(argparse.Namespace(
+        job=sh_job_id, item=[1], template=None, template_file=None,
+        recipe=None, params_file=str(params_path), save_recipe="nanjing-warm-v1",
+        recipe_title="南京暖调通透", recipe_prompt="偏暖一点 天空压暗", overwrite_recipe=False,
+        library=None, include_wechat=False, allow_download=False, include_balanced=False, force_landscape=False,
+    ))
+    assert replan_llm["items"][0]["source"] == "shared-album"
+    assert last_photos_payload["recipe"] == "nanjing-warm-v1"
+    assert last_photos_payload["parameters"]["warmth"] == 10
+    listed = workflow.recipe_command(argparse.Namespace(recipe_action="list"))["recipes"]
+    assert len(listed) == 1 and listed[0]["id"] == "nanjing-warm-v1" and listed[0]["title"] == "南京暖调通透"
+    shown = workflow.recipe_command(argparse.Namespace(recipe_action="show", name="nanjing-warm-v1"))
+    assert shown["adjustments"]["highlights"] == -25
+    replan_reuse = workflow.replan_command(argparse.Namespace(
+        job=sh_job_id, item=[1], template=None, template_file=None,
+        recipe="nanjing-warm-v1", params_file=None, save_recipe=None,
+        recipe_title=None, recipe_prompt=None, overwrite_recipe=False,
+        library=None, include_wechat=False, allow_download=False, include_balanced=False, force_landscape=False,
+    ))
+    assert replan_reuse["items"][0]["source"] == "shared-album"
+    assert last_photos_payload["recipe"] == "nanjing-warm-v1"
+    assert workflow.recipe_command(argparse.Namespace(recipe_action="remove", name="nanjing-warm-v1"))["removed"] is True
+
+    print("All smoke tests passed (HDR Gain Map, iPhone sliders & LLM recipes, paired pending/review sync, Shared Album, WeChat-only, Trips)")

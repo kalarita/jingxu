@@ -25,3 +25,27 @@ A template applies tone intent to each image. The engine estimates scene and lig
 Valid terrain values are `mountain`, `forest`, `water`, `coast`, and `landscape`. Valid light values are `dim`, `daylight`, `backlit`, and `sunset`. An empty list is a wildcard. Numeric ranges are target median 0.25–0.65 in sRGB, max exposure 0–0.5 EV, max shadow lift 0–0.25, max highlight reduction 0–0.35, vibrance −0.12–0.12, and added near-white pixel fraction 0–0.006. ID length is 1–64 lowercase ASCII letters, digits, or hyphens.
 
 For a trial, pass the JSON to `replan JOB --item N --template-file PATH` (repeat `--item N` for multiple representative photos). Compare the rendered previews and the before/after metrics. Only use `template add PATH` once the user wants to reuse it. Repeated IDs require a new versioned ID. A saved terrain-specific recipe has priority over broad defaults for the matching lighting, and can be selected explicitly with `--template ID`.
+
+## Direct iPhone-style parameters & saved LLM recipes (`recipes.json`)
+
+When the user adds adjustment keywords (without the `jx:` prefix) or caption notes (without `[景序]`) to a preview in **修图 · 重修**, `photo review JOB` sets `needsLLM: true` and returns `userKeywords`, `userNote`, `currentParameters`, and metrics. The LLM outputs a JSON object using Apple Photos / iPhone `-100..100` sliders (`sharpness` `0..100`) and passes it to `replan JOB --item N --params-file PATH --save-recipe ID --recipe-title "..." --recipe-prompt "..."`:
+
+```json
+{
+  "exposure": 12,
+  "brilliance": 18,
+  "highlights": -25,
+  "shadows": 20,
+  "contrast": 8,
+  "brightness": 0,
+  "blackPoint": 6,
+  "saturation": 5,
+  "vibrance": 14,
+  "warmth": 10,
+  "tint": 0,
+  "definition": 12,
+  "sharpness": 10
+}
+```
+
+Any omitted field defaults to `0`. Saved recipes live in `~/Library/Application Support/Jingxu Photos/recipes.json` and can be listed with `photo recipe list`, inspected with `photo recipe show ID`, saved with `photo recipe save PATH --id ID`, removed with `photo recipe remove ID`, and applied directly with `--recipe ID` in `plan` or `replan`.

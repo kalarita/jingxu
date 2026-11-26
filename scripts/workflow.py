@@ -36,10 +36,16 @@ EXECUTABLE = APP / "Contents" / "MacOS" / BINARY_NAME
 SOURCE_STAMP = APP / "Contents" / "Resources" / "source.sha256"
 BUILTIN_TEMPLATES = SKILL / "assets" / "templates.json"
 CUSTOM_TEMPLATES = STATE / "templates.json"
+RECIPES_FILE = STATE / "recipes.json"
 JOB_PATTERN = re.compile(r"[0-9a-f]{12}")
+RECIPE_ID_PATTERN = re.compile(r"[a-z0-9-]{1,64}")
 TEMPLATE_FIELDS = {
     "id", "terrain", "light", "targetMedian", "maxExposureEV", "maxShadowLift",
     "maxHighlightReduction", "vibrance", "maxAddedHighlightClipping",
+}
+PARAM_FIELDS = {
+    "exposure", "brilliance", "highlights", "shadows", "contrast", "brightness",
+    "blackPoint", "saturation", "vibrance", "warmth", "tint", "definition", "sharpness",
 }
 
 
@@ -134,7 +140,7 @@ def native(action, **data):
     with tempfile.TemporaryDirectory(prefix="request-", dir=STATE) as tmp:
         request, response = Path(tmp) / "request.json", Path(tmp) / "result.json"
         write_json(request, {"action": action, **data})
-        if action in {"file", "validate"}:
+        if action in {"file", "validate", "validate-params"}:
             shell([str(exe), str(request), str(response)], timeout=600)
         else:
             shell(["/usr/bin/open", "-n", "-W", "-a", str(APP), "--args", str(request), str(response)], timeout=1800)
@@ -168,6 +174,59 @@ def require_template(name):
     if not selected:
         raise WorkflowError(f"Unknown template: {name}")
     return selected
+
+
+def load_recipes():
+    return read_json(RECIPES_FILE) if RECIPES_FILE.exists() else []
+
+
+def require_recipe(name):
+    for entry in load_recipes():
+        if entry["id"] == name:
+            return entry
+    raise WorkflowError(f"Unknown recipe: {name}")
+
+
+def parse_params_file(path):
+    absolute = Path(path).expanduser().resolve(strict=True)
+    raw = read_json(absolute)
+    if not isinstance(raw, dict):
+        raise WorkflowError("Parameters file must be a JSON object")
+    adjustments = raw.get("adjustments") if isinstance(raw.get("adjustments"), dict) else raw
+    unknown = set(adjustments) - PARAM_FIELDS
+    if not adjustments or unknown:
+        raise WorkflowError(
+            f"Parameters must only use iPhone slider fields: {', '.join(sorted(PARAM_FIELDS))}"
+        )
+    validated = native("validate-params", parameters=adjustments)["parameters"]
+    return validated, raw
+
+
+def save_recipe_entry(recipe_id, adjustments, *, title=None, user_prompt=None, terrain=None, light=None, overwrite=False):
+    if not RECIPE_ID_PATTERN.fullmatch(recipe_id):
+        raise WorkflowError("Recipe ID must be 1-64 lowercase ASCII letters, digits, or hyphens")
+    validated = native("validate-params", parameters=adjustments)["parameters"]
+    now = datetime.now(tz=timezone.utc).isoformat()
+    current = load_recipes()
+    existing_idx = next((i for i, item in enumerate(current) if item["id"] == recipe_id), None)
+    if existing_idx is not None and not overwrite:
+        raise WorkflowError(f"Recipe ID already exists: {recipe_id}. Use a new versioned ID or --overwrite.")
+    entry = {
+        "id": recipe_id,
+        "title": title or recipe_id,
+        "userPrompt": user_prompt or "",
+        "terrain": terrain or [],
+        "light": light or [],
+        "adjustments": validated,
+        "createdAt": current[existing_idx]["createdAt"] if existing_idx is not None else now,
+        "updatedAt": now,
+    }
+    if existing_idx is not None:
+        current[existing_idx] = entry
+    else:
+        current.append(entry)
+    write_json(RECIPES_FILE, current)
+    return entry
 
 
 def scope_args(args):
@@ -214,7 +273,8 @@ def summarize(manifest, job):
         entry = {
             "item": row["number"], "name": row["name"], "source": row["source"],
             "decision": analysis["decision"], "reason": analysis["reason"],
-            "terrain": analysis.get("terrain"), "light": analysis.get("light"), "template": analysis.get("template"),
+            "terrain": analysis.get("terrain"), "light": analysis.get("light"),
+            "template": analysis.get("template"), "recipe": analysis.get("recipe"),
             "preview": analysis.get("preview"), "review": row.get("review"), "status": row.get("status"),
             "blocked": row.get("blocked"),
             "hdr": bool(analysis.get("hdr")),
@@ -222,6 +282,20 @@ def summarize(manifest, job):
             "raw": bool(analysis.get("raw")),
             "previewOnly": is_preview_only(row),
         }
+        if analysis.get("systemCaption"):
+            entry["systemCaption"] = analysis["systemCaption"]
+        if row.get("userKeywords"):
+            entry["userKeywords"] = row["userKeywords"]
+        if row.get("userNote"):
+            entry["userNote"] = row["userNote"]
+        if row.get("needsLLM"):
+            entry["needsLLM"] = True
+            if analysis.get("parameters"):
+                entry["currentParameters"] = analysis["parameters"]
+            if analysis.get("before"):
+                entry["beforeMetrics"] = analysis["before"]
+            if analysis.get("after"):
+                entry["afterMetrics"] = analysis["after"]
         if row.get("sharedAlbum"):
             entry["sharedAlbum"] = row["sharedAlbum"]
         if row.get("importedAssetID"):
@@ -238,6 +312,29 @@ def summarize(manifest, job):
 
 def create_plan(options, *, files=None, ids=None, scope=None):
     trial = getattr(options, "template_file", None)
+    params_file = getattr(options, "params_file", None)
+    recipe_id = getattr(options, "recipe", None)
+    save_recipe_id = getattr(options, "save_recipe", None)
+    custom_params = None
+    recipe_name = None
+    if params_file:
+        custom_params, raw_meta = parse_params_file(params_file)
+        recipe_name = save_recipe_id or raw_meta.get("id") or Path(params_file).stem
+        if save_recipe_id:
+            save_recipe_entry(
+                save_recipe_id,
+                custom_params,
+                title=getattr(options, "recipe_title", None) or raw_meta.get("title"),
+                user_prompt=getattr(options, "recipe_prompt", None) or raw_meta.get("userPrompt"),
+                terrain=raw_meta.get("terrain"),
+                light=raw_meta.get("light"),
+                overwrite=getattr(options, "overwrite_recipe", False),
+            )
+    elif recipe_id:
+        rec = require_recipe(recipe_id)
+        custom_params = rec["adjustments"]
+        recipe_name = rec["id"]
+
     selected = [template_candidate(trial)] if trial else require_template(options.template)
     caps = {entry["id"]: entry["maxAddedHighlightClipping"] for entry in selected}
     job_id = uuid4().hex[:12]
@@ -251,6 +348,9 @@ def create_plan(options, *, files=None, ids=None, scope=None):
         "templates": selected, "previewDir": str(directory), "network": options.allow_download,
         "includeBalanced": options.include_balanced, "forceLandscape": options.force_landscape,
     }
+    if custom_params is not None:
+        payload["parameters"] = custom_params
+        payload["recipe"] = recipe_name
     if files is not None:
         payload["files"] = files
     else:
@@ -265,7 +365,7 @@ def create_plan(options, *, files=None, ids=None, scope=None):
             key = f"{job_id}-{uuid4().hex[:12]}"
             row.update({
                 "number": number, "key": key, "filename": f"JingxuPhotos-Preview-{key}.jpg",
-                "clippingCap": caps.get(row["analysis"].get("template"), 0),
+                "clippingCap": 0.02 if custom_params is not None else caps.get(row["analysis"].get("template"), 0),
             })
             if row["analysis"].get("preview"):
                 path = Path(row["analysis"]["preview"])
@@ -378,8 +478,9 @@ def photo_payload(row):
 def prepare_apply(row):
     payload = photo_payload(row)
     payload["source"] = row["source"]
-    for field in ["parameters", "hdr", "hdrGainMap", "raw"]:
-        payload[field] = row["analysis"].get(field)
+    for field in ["parameters", "hdr", "hdrGainMap", "raw", "recipe"]:
+        if row["analysis"].get(field) is not None:
+            payload[field] = row["analysis"].get(field)
     if row.get("sharedAlbum"):
         payload["sharedAlbum"] = row["sharedAlbum"]
     if row.get("importedAssetID"):
@@ -394,15 +495,33 @@ def publishable(row):
     return row["source"] in {"photos", "shared-album"} and bool(analysis.get("preview")) and not is_preview_only(row) and not row.get("cleaned")
 
 
-def refresh_review(manifest, job):
+def refresh_review(manifest, job, *, sync_pending=True, library=None):
     chosen = [row for row in job["items"] if row.get("previewID") and not row.get("cleaned")]
     if not chosen:
-        return
-    response = native("review", previewIDs=[row["previewID"] for row in chosen])
-    decisions = {entry["previewID"]: entry["decision"] for entry in response["items"]}
+        return {}
+    review_items = [
+        {
+            "previewID": row["previewID"],
+            **({"originalID": row["id"]} if row.get("source") == "photos" else {}),
+        }
+        for row in chosen
+    ]
+    response = native(
+        "review",
+        items=review_items,
+        db=source_database(library),
+        syncPending=sync_pending,
+    )
+    by_preview = {entry["previewID"]: entry for entry in response["items"]}
     for row in chosen:
-        row["review"] = decisions[row["previewID"]]
+        info = by_preview[row["previewID"]]
+        row["review"] = info["decision"]
+        row["systemKeywords"] = info.get("systemKeywords", [])
+        row["userKeywords"] = info.get("userKeywords", [])
+        row["userNote"] = info.get("userNote", "")
+        row["needsLLM"] = bool(info.get("needsLLM", False))
     write_json(manifest, job)
+    return response
 
 
 def publish_command(args):
@@ -415,6 +534,8 @@ def publish_command(args):
         record = {field: row[field] for field in ["key", "filename"]}
         path = Path(row["analysis"]["preview"])
         record["path"] = str(path)
+        if row.get("source") == "photos":
+            record["originalID"] = row["id"]
         if row.get("previewID"):
             record["previewID"] = row["previewID"]
         elif hashlib.sha256(path.read_bytes()).hexdigest() != row["previewSHA256"]:
@@ -431,14 +552,25 @@ def publish_command(args):
     write_json(manifest, job)
     return {
         "job": job["id"], "published": [row["number"] for row in rows if row["key"] in ids],
+        "pairedOriginalsAdded": result.get("pairedOriginalsAdded", 0),
         "albums": result.get("albums"), "committed": True,
     }
 
 
 def review_command(args):
     manifest, job = open_job(args.job)
-    refresh_review(manifest, job)
-    return summarize(manifest, job)
+    meta = refresh_review(
+        manifest,
+        job,
+        sync_pending=not getattr(args, "no_sync_pending", False),
+        library=getattr(args, "library", None),
+    )
+    out = summarize(manifest, job)
+    if meta:
+        out["removedFromPending"] = meta.get("removedFromPending", 0)
+        if meta.get("annotationWarning"):
+            out["annotationWarning"] = meta["annotationWarning"]
+    return out
 
 
 def apply_command(args):
@@ -498,11 +630,20 @@ def cleanup_command(args):
     ]
     if not args.commit or not rows:
         return {"job": job["id"], "eligible": [row["number"] for row in rows], "removed": 0, "committed": args.commit}
-    result = native("cleanup", items=[photo_payload(row) for row in rows])
+    cleanup_items = [
+        {**photo_payload(row), **({"originalID": row["id"]} if row.get("source") == "photos" else {})}
+        for row in rows
+    ]
+    result = native("cleanup", items=cleanup_items)
     for row in rows:
         row["cleaned"] = True
     write_json(manifest, job)
-    return {"job": job["id"], "removed": result["removed"], "committed": True}
+    return {
+        "job": job["id"],
+        "removed": result["removed"],
+        "unlinkedOriginals": result.get("unlinkedOriginals", 0),
+        "committed": True,
+    }
 
 
 def replan_command(args):
@@ -580,6 +721,35 @@ def archive_command(args):
         if getattr(args, "wechat_album", None):
             payload["wechatAlbum"] = args.wechat_album
     return native("archive", **payload)
+
+
+def recipe_command(args):
+    action = args.recipe_action
+    if action == "list":
+        return {"recipes": load_recipes()}
+    if action == "show":
+        return require_recipe(args.name)
+    if action == "remove":
+        current = load_recipes()
+        remaining = [entry for entry in current if entry["id"] != args.name]
+        if len(remaining) == len(current):
+            raise WorkflowError(f"Recipe not found: {args.name}")
+        write_json(RECIPES_FILE, remaining)
+        return {"id": args.name, "removed": True}
+    adjustments, raw_meta = parse_params_file(args.path)
+    recipe_id = args.id or raw_meta.get("id")
+    if not recipe_id:
+        raise WorkflowError("Provide --id or include an 'id' field in the recipe JSON")
+    entry = save_recipe_entry(
+        recipe_id,
+        adjustments,
+        title=args.title or raw_meta.get("title"),
+        user_prompt=args.prompt or raw_meta.get("userPrompt"),
+        terrain=args.terrain or raw_meta.get("terrain"),
+        light=args.light or raw_meta.get("light"),
+        overwrite=args.overwrite,
+    )
+    return {"recipe": entry, "saved": True}
 
 
 def template_command(args):
@@ -754,6 +924,12 @@ def options_for_plan(command):
     template = command.add_mutually_exclusive_group()
     template.add_argument("--template")
     template.add_argument("--template-file")
+    template.add_argument("--recipe", help="Reuse a saved LLM/custom iPhone-slider recipe by ID")
+    template.add_argument("--params-file", help="Apply explicit iPhone-slider (-100..100) JSON parameters")
+    command.add_argument("--save-recipe", help="Save --params-file parameters as a reusable recipe ID")
+    command.add_argument("--recipe-title", help="Human-readable title when saving a recipe")
+    command.add_argument("--recipe-prompt", help="Original user keywords/caption when saving a recipe")
+    command.add_argument("--overwrite-recipe", action="store_true")
     command.add_argument("--library")
     command.add_argument("--include-wechat", action="store_true")
     command.add_argument("--allow-download", action="store_true")
@@ -799,6 +975,9 @@ def parse_args():
     ):
         command = commands.add_parser(name)
         options_for_job(command, multiple=name != "review", commit=name != "review")
+        if name == "review":
+            command.add_argument("--no-sync-pending", action="store_true", help="Do not auto-remove decided items from 待审核")
+            command.add_argument("--library")
         if name == "cleanup":
             command.add_argument("--include-pending", action="store_true")
         command.set_defaults(handler=handler)
@@ -840,6 +1019,23 @@ def parse_args():
     remove = template_modes.add_parser("remove")
     remove.add_argument("name")
     template.set_defaults(handler=template_command)
+
+    recipe = commands.add_parser("recipe", help="Manage saved LLM/custom iPhone-slider editing recipes")
+    recipe_modes = recipe.add_subparsers(dest="recipe_action", required=True)
+    recipe_modes.add_parser("list")
+    r_show = recipe_modes.add_parser("show")
+    r_show.add_argument("name")
+    r_save = recipe_modes.add_parser("save")
+    r_save.add_argument("path")
+    r_save.add_argument("--id")
+    r_save.add_argument("--title")
+    r_save.add_argument("--prompt")
+    r_save.add_argument("--terrain", action="append")
+    r_save.add_argument("--light", action="append")
+    r_save.add_argument("--overwrite", action="store_true")
+    r_remove = recipe_modes.add_parser("remove")
+    r_remove.add_argument("name")
+    recipe.set_defaults(handler=recipe_command)
 
     jobs = commands.add_parser("jobs", help="List recent local jobs and cache usage")
     jobs.add_argument("--limit", type=in_range(1, 200), default=20)

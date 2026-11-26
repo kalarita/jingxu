@@ -57,15 +57,20 @@ ln -sfn "$repo_dir" "$HOME/.gemini/config/skills/jingxu-photos"
 ./scripts/photo publish JOB --commit
 ```
 
-首次访问图库时，macOS 可能要求授权 **Jingxu Photos**。用返回的任务 ID 替换 `JOB`。发布后的预览会进入 **修图 · 待审核**（HDR 照片的预览同样保留 HDR Gain Map）。开启 iCloud 照片时，可以在 iPhone 上直接查看真实 HDR 效果，把满意的预览加入 **修图 · 通过**，把需要调整的加入 **修图 · 重修**。
+首次访问图库时，macOS 可能要求授权 **Jingxu Photos**。用返回的任务 ID 替换 `JOB`。发布预览时，工具会为预览图加上右下角「**景序 · 预览**」小水印并写入 `jx:` 词头参数关键词与 `[景序]` 说明，同时把**原图与预览一起放进「修图 · 待审核」**（紧邻排列方便左右滑动对比）。你在 iPhone/Mac 上只需把满意的预览加入 **「修图 · 通过」**，把不满意的加入 **「修图 · 重修」**（并在说明或关键词里直接写调整要求，如 `暗部提亮一点，天空压暗，偏暖`——不含 `jx:` 词头即可）。运行 `review` 时会自动把已分类条目从「待审核」移出（绝不删除原图）。
+
+当「修图 · 重修」里的预览带有你的关键词/说明时，大模型仅负责将其翻译为 **iPhone 照片同款 `-100 ~ +100` 调色参数**（曝光、鲜明度、高光、阴影、对比度、亮度、黑点、饱和度、自然饱和度、色温、色调、清晰度、锐度），交由本地 Core Image 引擎重新渲染（保留 P3 + HDR），并可自动保存为可复用方案（`recipes.json`）：
 
 ```sh
 ./scripts/photo review JOB
+./scripts/photo replan JOB --item 1 --params-file adjust.json --save-recipe warm-sunset-v1 --recipe-title "暖调日落"
+./scripts/photo recipe list
+./scripts/photo plan --days 3 --recipe warm-sunset-v1 --allow-download
 ./scripts/photo apply JOB
 ./scripts/photo apply JOB --commit
 ```
 
-提交时会检查审核相簿、原照版本和已有编辑，写回完全非破坏性，随时可用 `revert JOB --item N --commit` 撤销：
+最终写回原照时**不会有任何水印**，提交时会检查审核相簿、原照版本和已有编辑，写回完全非破坏性，随时可用 `revert JOB --item N --commit` 撤销：
 
 - **静态 SDR / Gain Map HDR 照片**（iPhone Smart HDR HEIC/JPEG）：保留 Display P3 色域与 HDR Gain Map 写回（优先 HEIC，回退 JPEG）。
 - **Live Photo**：支持 SDR 配对视频 + SDR/Gain Map HDR 静态帧保真写回（动图与 HDR 静态帧同时保留）；HLG / PQ / Dolby Vision HDR 配对视频仍受保护，不降级写回。
