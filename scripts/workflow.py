@@ -1,28 +1,37 @@
 #!/usr/bin/env python3
-"""Local command and job-state interface for Mac Photo Workflow."""
+"""Local command and job-state interface for Jingxu Photos."""
 
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
 
 SKILL = Path(__file__).resolve().parent.parent
 NATIVE = SKILL / "scripts" / "native"
-BINARY_NAME = "MacPhotoWorkflow"
-STATE = Path(os.environ.get(
-    "MAC_PHOTO_WORKFLOW_STATE",
-    str(Path.home() / "Library" / "Application Support" / "Mac Photo Workflow"),
-)).expanduser().resolve()
-APP = STATE / "Mac Photo Workflow.app"
+BINARY_NAME = "JingxuPhotos"
+APP_NAME = "Jingxu Photos.app"
+MIN_MACOS_MAJOR = 15
+MAX_INCREMENTAL_RETRIES = 3
+
+STATE = Path(
+    os.environ.get("JINGXU_PHOTOS_STATE")
+    or os.environ.get("MAC_PHOTO_WORKFLOW_STATE")
+    or str(Path.home() / "Library" / "Application Support" / "Jingxu Photos")
+).expanduser().resolve()
+APP = STATE / APP_NAME
 EXECUTABLE = APP / "Contents" / "MacOS" / BINARY_NAME
 SOURCE_STAMP = APP / "Contents" / "Resources" / "source.sha256"
 BUILTIN_TEMPLATES = SKILL / "assets" / "templates.json"
@@ -69,9 +78,22 @@ def shell(command, timeout=180):
     return result.stdout
 
 
-def engine():
+def ensure_supported_macos():
     if sys.platform != "darwin":
-        raise WorkflowError("Mac Photo Workflow requires macOS and Apple Command Line Tools")
+        raise WorkflowError(f"Jingxu Photos requires macOS {MIN_MACOS_MAJOR}.0 or later and Apple Command Line Tools")
+    version_str = platform.mac_ver()[0]
+    try:
+        major = int(version_str.split(".")[0]) if version_str else 0
+    except ValueError:
+        major = 0
+    if major and major < MIN_MACOS_MAJOR:
+        raise WorkflowError(
+            f"Jingxu Photos requires macOS {MIN_MACOS_MAJOR}.0 or later for HDR Gain Map support (detected macOS {version_str})"
+        )
+
+
+def engine():
+    ensure_supported_macos()
     sources = sorted(NATIVE.glob("*.swift"))
     fingerprint = hashlib.sha256()
     for path in [*sources, NATIVE / "Info.plist"]:
@@ -89,7 +111,7 @@ def engine():
         shutil.copyfile(NATIVE / "Info.plist", bundle / "Contents" / "Info.plist")
         (resources / "source.sha256").write_text(signature + "\n")
         shell([
-            "/usr/bin/xcrun", "swiftc", "-O", "-suppress-warnings", "-module-cache-path", str(STATE / "swift-cache"),
+            "/usr/bin/xcrun", "swiftc", "-O", "-module-cache-path", str(STATE / "swift-cache"),
             *(str(path) for path in sources), "-o", str(bin_dir / BINARY_NAME),
         ])
         shell(["/usr/bin/xattr", "-cr", str(bundle)])
@@ -117,7 +139,10 @@ def native(action, **data):
         else:
             shell(["/usr/bin/open", "-n", "-W", "-a", str(APP), "--args", str(request), str(response)], timeout=1800)
         if not response.is_file():
-            raise WorkflowError("The native Photos helper exited before writing a response")
+            raise WorkflowError(
+                "The native Photos helper exited before writing a response. "
+                "If running inside an agent sandbox, rerun with host permissions so LaunchServices and Photos access are available."
+            )
         message = read_json(response)
         if "error" in message:
             raise WorkflowError(message["error"])
@@ -147,12 +172,15 @@ def require_template(name):
 
 def scope_args(args):
     values = {"limit": args.limit}
+    shared_album = getattr(args, "shared_album", None)
     if args.days is not None:
         values["days"] = args.days
-    elif not getattr(args, "album", None):
+    elif not getattr(args, "album", None) and not shared_album:
         values["days"] = 7
     if getattr(args, "album", None):
         values["album"] = args.album
+    if shared_album:
+        values["sharedAlbum"] = shared_album
     return values
 
 
@@ -170,18 +198,37 @@ def open_job(job):
     return manifest, read_json(manifest)
 
 
+def is_preview_only(row):
+    analysis = row["analysis"]
+    unsupported_hdr = bool(analysis.get("hdr")) and not bool(analysis.get("hdrGainMap"))
+    return bool(
+        unsupported_hdr or analysis.get("raw") or row.get("existingEdit")
+        or row["source"] not in {"photos", "shared-album"}
+    )
+
+
 def summarize(manifest, job):
     entries = []
     for row in job["items"]:
         analysis = row["analysis"]
-        entries.append({
+        entry = {
             "item": row["number"], "name": row["name"], "source": row["source"],
             "decision": analysis["decision"], "reason": analysis["reason"],
             "terrain": analysis.get("terrain"), "light": analysis.get("light"), "template": analysis.get("template"),
             "preview": analysis.get("preview"), "review": row.get("review"), "status": row.get("status"),
             "blocked": row.get("blocked"),
-            "previewOnly": bool(analysis.get("hdr") or analysis.get("raw") or row.get("existingEdit") or row["source"] != "photos"),
-        })
+            "hdr": bool(analysis.get("hdr")),
+            "hdrGainMap": bool(analysis.get("hdrGainMap")),
+            "raw": bool(analysis.get("raw")),
+            "previewOnly": is_preview_only(row),
+        }
+        if row.get("sharedAlbum"):
+            entry["sharedAlbum"] = row["sharedAlbum"]
+        if row.get("importedAssetID"):
+            entry["importedAssetID"] = row["importedAssetID"]
+        if row.get("targetAlbum"):
+            entry["targetAlbum"] = row["targetAlbum"]
+        entries.append(entry)
     return {
         "job": job["id"], "report": str(manifest), "counts": dict(Counter(row["decision"] for row in entries)),
         "skippedScreenshots": job.get("skippedScreenshots", 0), "skippedWeChat": job.get("skippedWeChat", 0),
@@ -197,6 +244,9 @@ def create_plan(options, *, files=None, ids=None, scope=None):
     directory = job_directory(job_id)
     directory.mkdir(parents=True, mode=0o700)
     manifest = directory / "job.json"
+    include_wechat = bool(getattr(options, "include_wechat", False))
+    scope_dict = scope or {}
+    is_shared = bool(scope_dict.get("sharedAlbum") or scope_dict.get("source") == "shared-album")
     payload = {
         "templates": selected, "previewDir": str(directory), "network": options.allow_download,
         "includeBalanced": options.include_balanced, "forceLandscape": options.force_landscape,
@@ -204,8 +254,8 @@ def create_plan(options, *, files=None, ids=None, scope=None):
     if files is not None:
         payload["files"] = files
     else:
-        payload.update(scope or {})
-        if not getattr(options, "include_wechat", False):
+        payload.update(scope_dict)
+        if not include_wechat and not is_shared:
             payload["db"] = source_database(getattr(options, "library", None))
         if ids is not None:
             payload["assetIDs"] = ids
@@ -214,15 +264,17 @@ def create_plan(options, *, files=None, ids=None, scope=None):
         for number, row in enumerate(result["items"], 1):
             key = f"{job_id}-{uuid4().hex[:12]}"
             row.update({
-                "number": number, "key": key, "filename": f"MacPhotoWorkflow-Preview-{key}.jpg",
+                "number": number, "key": key, "filename": f"JingxuPhotos-Preview-{key}.jpg",
                 "clippingCap": caps.get(row["analysis"].get("template"), 0),
             })
             if row["analysis"].get("preview"):
                 path = Path(row["analysis"]["preview"])
                 row["previewSHA256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         job = {
-            "id": job_id, "network": options.allow_download, "scope": scope or {},
+            "id": job_id, "network": options.allow_download, "scope": scope_dict,
             "includeBalanced": options.include_balanced, "forceLandscape": options.force_landscape,
+            "includeWeChat": include_wechat,
+            **({"sharedAlbum": scope_dict["sharedAlbum"]} if scope_dict.get("sharedAlbum") else {}),
             **result,
         }
         write_json(manifest, job)
@@ -230,6 +282,16 @@ def create_plan(options, *, files=None, ids=None, scope=None):
         shutil.rmtree(directory)
         raise
     return manifest, job
+
+
+def record_applied_for_incremental(asset_ids):
+    cursor_path = STATE / "incremental.json"
+    if not asset_ids or not cursor_path.exists():
+        return
+    queue = read_json(cursor_path)
+    ignored = list(dict.fromkeys([*queue.get("ignoredApplied", []), *asset_ids]))[-500:]
+    queue["ignoredApplied"] = ignored
+    write_json(cursor_path, queue)
 
 
 def incremental_plan(args):
@@ -242,28 +304,59 @@ def incremental_plan(args):
         if current:
             raise WorkflowError(f"Photos history could not resume: {error}. Use --reset-incremental for a new date-window scan.") from error
         raise
-    added = [*current.get("pending", []), *update["changed"]]
+    ignored_applied = set(current.get("ignoredApplied", []))
+    fresh_changed = []
+    for asset_id in update["changed"]:
+        if asset_id in ignored_applied:
+            ignored_applied.remove(asset_id)
+            continue
+        fresh_changed.append(asset_id)
+    added = [*current.get("pending", []), *fresh_changed]
     removed = set(update["removed"])
     pending = list(dict.fromkeys(asset for asset in added if asset not in removed))
-    queue = {"cursor": update["cursor"], "pending": pending}
+    retries = {k: v for k, v in current.get("retries", {}).items() if k in pending}
+    queue = {
+        "cursor": update["cursor"],
+        "pending": pending,
+        "retries": retries,
+        "ignoredApplied": list(ignored_applied)[-500:],
+    }
     write_json(cursor_path, queue)
     if not pending:
         return {"job": None, "remaining": 0, "message": "No changed photo records"}
     selected = pending[:args.limit]
-    manifest, job = create_plan(args, ids=selected)
-    retry = {row["id"] for row in job["items"] if row["analysis"]["decision"] == "error"}
-    queue["pending"] = pending[args.limit:] + [item for item in selected if item in retry]
+    manifest, job = create_plan(args, ids=selected, scope={"limit": len(selected)})
+    errored = {row["id"] for row in job["items"] if row["analysis"]["decision"] == "error"}
+    requeue = []
+    dropped = []
+    for item_id in selected:
+        if item_id in errored:
+            count = retries.get(item_id, 0) + 1
+            if count < MAX_INCREMENTAL_RETRIES:
+                retries[item_id] = count
+                requeue.append(item_id)
+            else:
+                retries.pop(item_id, None)
+                dropped.append(item_id)
+        else:
+            retries.pop(item_id, None)
+    queue["pending"] = pending[args.limit:] + requeue
+    queue["retries"] = retries
     write_json(cursor_path, queue)
-    return {**summarize(manifest, job), "remaining": len(queue["pending"])}
+    summary = {**summarize(manifest, job), "remaining": len(queue["pending"])}
+    if dropped:
+        summary["droppedErrors"] = dropped
+    return summary
 
 
 def plan_command(args):
+    shared_album = getattr(args, "shared_album", None)
     if getattr(args, "incremental", False) or getattr(args, "reset_incremental", False):
-        if args.files or args.album:
+        if args.files or args.album or shared_album:
             raise WorkflowError("Incremental planning uses the system library. Use a normal plan for particular files or albums.")
         return incremental_plan(args)
-    if args.files and args.album:
-        raise WorkflowError("Select Finder files or one Photos album")
+    if sum(bool(source) for source in (args.files, args.album, shared_album)) > 1:
+        raise WorkflowError("Select Finder files, one regular album, or one shared album")
     paths = [str(Path(p).expanduser().resolve(strict=True)) for p in args.files]
     if any(not Path(path).is_file() for path in paths):
         raise WorkflowError("Pass image files, one path per argument")
@@ -284,8 +377,13 @@ def photo_payload(row):
 
 def prepare_apply(row):
     payload = photo_payload(row)
-    for field in ["parameters", "hdr", "raw"]:
+    payload["source"] = row["source"]
+    for field in ["parameters", "hdr", "hdrGainMap", "raw"]:
         payload[field] = row["analysis"].get(field)
+    if row.get("sharedAlbum"):
+        payload["sharedAlbum"] = row["sharedAlbum"]
+    if row.get("importedAssetID"):
+        payload["importedAssetID"] = row["importedAssetID"]
     payload["clippingCap"] = row["clippingCap"]
     payload["version"] = row["version"]
     return payload
@@ -293,9 +391,7 @@ def prepare_apply(row):
 
 def publishable(row):
     analysis = row["analysis"]
-    return row["source"] == "photos" and bool(analysis.get("preview")) and not (
-        analysis.get("hdr") or analysis.get("raw") or row.get("existingEdit") or row.get("cleaned")
-    )
+    return row["source"] in {"photos", "shared-album"} and bool(analysis.get("preview")) and not is_preview_only(row) and not row.get("cleaned")
 
 
 def refresh_review(manifest, job):
@@ -359,13 +455,21 @@ def apply_command(args):
     result = native("apply", items=[prepare_apply(row) for row in rows], network=job["network"])
     by_key = {item["key"]: item for item in result["items"]}
     outcomes = []
+    applied_ids = []
     for row in rows:
         outcome = by_key[row["key"]]
         row["status"] = outcome["status"]
         row["blocked"] = outcome.get("reason")
+        if outcome.get("importedAssetID"):
+            row["importedAssetID"] = outcome["importedAssetID"]
+        if outcome.get("targetAlbum"):
+            row["targetAlbum"] = outcome["targetAlbum"]
+        if outcome["status"] == "applied":
+            applied_ids.append(row.get("importedAssetID") or row["id"])
         visible = {key: value for key, value in outcome.items() if key != "key"}
         outcomes.append({"item": row["number"], **visible})
     write_json(manifest, job)
+    record_applied_for_incremental(applied_ids)
     return {"job": job["id"], "items": outcomes, "committed": True}
 
 
@@ -378,7 +482,8 @@ def revert_command(args):
         raise WorkflowError("Only a documented writeback from this job can be reverted")
     if not args.commit:
         return {"job": job["id"], "item": args.item, "canRevert": True, "committed": False}
-    native("revert", id=row["id"], key=row["key"])
+    target_id = row.get("importedAssetID") or row["id"]
+    native("revert", id=target_id, key=row["key"])
     row["status"] = "reverted"
     write_json(manifest, job)
     return {"job": job["id"], "item": args.item, "status": "reverted", "committed": True}
@@ -407,12 +512,19 @@ def replan_command(args):
         rows = [row for row in rows if row.get("review") == "redo" or row["analysis"]["decision"] == "needs-template"]
     if not rows:
         raise WorkflowError("Select item numbers or refresh review first to find redo items")
-    args.allow_download |= old["network"]
+    args.allow_download |= bool(old.get("network", False))
     args.include_balanced = True
-    args.force_landscape |= old["forceLandscape"]
+    args.force_landscape |= bool(old.get("forceLandscape", False))
+    args.include_wechat |= bool(old.get("includeWeChat", False))
     if rows[0]["source"] == "file":
         return summarize(*create_plan(args, files=[row["id"] for row in rows]))
-    return summarize(*create_plan(args, ids=[row["id"] for row in rows]))
+    if rows[0]["source"] == "shared-album":
+        scope = {"limit": len(rows), "source": "shared-album"}
+        shared_name = old.get("sharedAlbum") or rows[0].get("sharedAlbum")
+        if shared_name:
+            scope["sharedAlbum"] = shared_name
+        return summarize(*create_plan(args, ids=[row["id"] for row in rows], scope=scope))
+    return summarize(*create_plan(args, ids=[row["id"] for row in rows], scope={"limit": len(rows)}))
 
 
 def source_database(location):
@@ -431,6 +543,16 @@ def archive_command(args):
 def template_command(args):
     if args.template_action == "list":
         return {"templates": templates()}
+    if args.template_action == "remove":
+        builtin_ids = {entry["id"] for entry in read_json(BUILTIN_TEMPLATES)}
+        if args.name in builtin_ids:
+            raise WorkflowError(f"Built-in template cannot be removed: {args.name}")
+        current = read_json(CUSTOM_TEMPLATES) if CUSTOM_TEMPLATES.exists() else []
+        remaining = [entry for entry in current if entry["id"] != args.name]
+        if len(remaining) == len(current):
+            raise WorkflowError(f"Custom template not found: {args.name}")
+        write_json(CUSTOM_TEMPLATES, remaining)
+        return {"id": args.name, "removed": True}
     new = template_candidate(args.path)
     existing = templates()
     if args.template_action == "add" and any(item["id"] == new["id"] for item in existing):
@@ -442,22 +564,127 @@ def template_command(args):
     return {"id": new["id"], "valid": True, "saved": args.template_action == "add"}
 
 
+def directory_bytes(path):
+    total = 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def jobs_command(args):
+    jobs_root = STATE / "jobs"
+    if not jobs_root.is_dir():
+        return {"jobs": [], "totalBytes": 0}
+    entries = []
+    for child in jobs_root.iterdir():
+        if not child.is_dir() or not JOB_PATTERN.fullmatch(child.name):
+            continue
+        manifest = child / "job.json"
+        if not manifest.is_file():
+            continue
+        try:
+            stat = manifest.stat()
+            job = read_json(manifest)
+        except (OSError, ValueError):
+            continue
+        items = job.get("items", [])
+        active_previews = sum(
+            1 for row in items
+            if row.get("previewID") and not row.get("cleaned") and row.get("status") not in {"applied", "reverted"}
+        )
+        entries.append({
+            "job": job.get("id", child.name),
+            "updatedAt": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+            "mtime": stat.st_mtime,
+            "items": len(items),
+            "decisions": dict(Counter(row.get("analysis", {}).get("decision", "unknown") for row in items)),
+            "statuses": dict(Counter(row["status"] for row in items if row.get("status"))),
+            "activePhotosPreviews": active_previews,
+            "bytes": directory_bytes(child),
+        })
+    entries.sort(key=lambda item: item["mtime"], reverse=True)
+    total_bytes = sum(item["bytes"] for item in entries)
+    visible = [{k: v for k, v in item.items() if k != "mtime"} for item in entries[:args.limit]]
+    return {"jobs": visible, "totalJobs": len(entries), "totalBytes": total_bytes}
+
+
+def prune_command(args):
+    jobs_root = STATE / "jobs"
+    if not jobs_root.is_dir():
+        return {"eligible": [], "removed": 0, "freedBytes": 0, "committed": args.commit}
+    cutoff = time.time() - (args.days * 86_400)
+    eligible = []
+    skipped_active = []
+    for child in sorted(jobs_root.iterdir(), key=lambda p: p.name):
+        if not child.is_dir() or not JOB_PATTERN.fullmatch(child.name):
+            continue
+        manifest = child / "job.json"
+        try:
+            mtime = manifest.stat().st_mtime if manifest.is_file() else child.stat().st_mtime
+        except OSError:
+            continue
+        if mtime > cutoff:
+            continue
+        has_active_review = False
+        if manifest.is_file():
+            try:
+                job = read_json(manifest)
+                has_active_review = any(
+                    row.get("previewID") and not row.get("cleaned") and row.get("status") not in {"applied", "reverted"}
+                    for row in job.get("items", [])
+                )
+            except (OSError, ValueError):
+                has_active_review = False
+        if has_active_review and not args.force:
+            skipped_active.append(child.name)
+            continue
+        eligible.append((child, directory_bytes(child)))
+    freed = sum(size for _, size in eligible)
+    if args.commit:
+        for child, _ in eligible:
+            shutil.rmtree(child, ignore_errors=True)
+    return {
+        "eligible": [child.name for child, _ in eligible],
+        "skippedActiveReview": skipped_active,
+        "removed": len(eligible) if args.commit else 0,
+        "freedBytes": freed if args.commit else 0,
+        "estimatedBytes": freed,
+        "committed": args.commit,
+    }
+
+
 def doctor_command(args):
     exe = engine()
-    result = {"runtime": str(exe), "state": str(STATE), "templates": native("validate", templates=templates())["templates"]}
+    result = {
+        "runtime": str(exe),
+        "state": str(STATE),
+        "macOS": platform.mac_ver()[0],
+        "templates": native("validate", templates=templates())["templates"],
+    }
     if args.photos:
         result.update(native("doctor"))
     return result
 
 
+def shared_albums_command(_args):
+    return native("shared-albums")
+
+
 def alfred_command(args):
     args.files = [args.file]
     args.album = None
+    args.shared_album = None
     args.days = None
     args.include_balanced = True
     args.force_landscape = True
+    args.include_wechat = False
     args.allow_download = False
     args.template = None
+    args.template_file = None
     args.limit = 1
     output = plan_command(args)
     row = output["items"][0]
@@ -511,10 +738,14 @@ def parse_args():
     plan = commands.add_parser("plan", help="Analyze locally and render eligible previews")
     plan.add_argument("files", nargs="*")
     options_for_scope(plan)
+    plan.add_argument("--shared-album", help="Scan an iCloud Shared Album (clones approved items into personal library on apply)")
     options_for_plan(plan)
     plan.add_argument("--incremental", action="store_true")
     plan.add_argument("--reset-incremental", action="store_true")
     plan.set_defaults(handler=plan_command)
+
+    shared_albums = commands.add_parser("shared-albums", help="List available iCloud Shared Albums")
+    shared_albums.set_defaults(handler=shared_albums_command)
 
     replan = commands.add_parser("replan", help="Render a new job from selected or redo items")
     options_for_job(replan, multiple=True)
@@ -544,11 +775,23 @@ def parse_args():
 
     template = commands.add_parser("template")
     template_modes = template.add_subparsers(dest="template_action", required=True)
-    for name in ["list", "check", "add"]:
+    template_modes.add_parser("list")
+    for name in ["check", "add"]:
         command = template_modes.add_parser(name)
-        if name != "list":
-            command.add_argument("path")
+        command.add_argument("path")
+    remove = template_modes.add_parser("remove")
+    remove.add_argument("name")
     template.set_defaults(handler=template_command)
+
+    jobs = commands.add_parser("jobs", help="List recent local jobs and cache usage")
+    jobs.add_argument("--limit", type=in_range(1, 200), default=20)
+    jobs.set_defaults(handler=jobs_command)
+
+    prune = commands.add_parser("prune", help="Remove old local job caches without touching Photos")
+    prune.add_argument("--days", type=in_range(0, 3650), default=14)
+    prune.add_argument("--force", action="store_true")
+    prune.add_argument("--commit", action="store_true")
+    prune.set_defaults(handler=prune_command)
 
     alfred = commands.add_parser("alfred-preview")
     alfred.add_argument("file")
@@ -556,11 +799,29 @@ def parse_args():
     return parser.parse_args()
 
 
+def acquire_lock(lock_file, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as error:
+            if error.errno not in {errno.EAGAIN, errno.EACCES}:
+                raise
+            if time.monotonic() >= deadline:
+                raise WorkflowError(
+                    "Another Jingxu Photos command is currently running. "
+                    "Check for a pending macOS Photos dialog or ongoing download, then retry."
+                ) from error
+            time.sleep(0.15)
+
+
 def main():
     args = parse_args()
     STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
+    lock_timeout = float(os.environ.get("JINGXU_PHOTOS_LOCK_TIMEOUT", "15"))
     with (STATE / "workflow.lock").open("a") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        acquire_lock(lock, timeout=lock_timeout)
         result = args.handler(args)
     if isinstance(result, str):
         print(result)

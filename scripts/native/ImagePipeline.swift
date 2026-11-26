@@ -63,6 +63,14 @@ struct Parameters: Codable {
     }
 }
 
+struct ImageTraits {
+    let hdr: Bool
+    let hdrGainMap: Bool
+    let raw: Bool
+    let headroom: Float
+    let gainMap: CIImage?
+}
+
 struct Assessment: Codable {
     let decision: String
     let reason: String
@@ -75,12 +83,33 @@ struct Assessment: Codable {
     let parameters: Parameters?
     let preview: String?
     let hdr: Bool
+    let hdrGainMap: Bool
     let raw: Bool
 }
 
 struct ImagePipeline {
-    let context = CIContext()
-    let rgb = CGColorSpace(name: CGColorSpace.sRGB)!
+    let linearWorking = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
+    let context: CIContext
+    let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+    let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
+
+    init() {
+        context = CIContext(options: [
+            .workingFormat: CIFormat.RGBAh,
+            .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!,
+        ])
+    }
+
+    func outputColorSpace(for image: CIImage) -> CGColorSpace {
+        if let cs = image.colorSpace {
+            if cs.isWideGamutRGB { return displayP3 }
+            if let name = cs.name as String?,
+               name.contains("P3") || name.contains("2020") || name.contains("AdobeRGB") {
+                return displayP3
+            }
+        }
+        return srgb
+    }
 
     func read(_ url: URL, hdr: Bool = false) throws -> CIImage {
         guard let image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: hdr]),
@@ -90,14 +119,64 @@ struct ImagePipeline {
         return image
     }
 
-    func characteristics(_ url: URL) throws -> (hdr: Bool, raw: Bool) {
-        let headroom = try read(url, hdr: true).contentHeadroom
+    func traits(for url: URL) throws -> ImageTraits {
+        let expanded = try read(url, hdr: true)
+        let headroom = max(1.0, expanded.contentHeadroom)
         let source = CGImageSourceCreateWithURL(url as CFURL, nil)
         let fileType = source.flatMap { CGImageSourceGetType($0) }.flatMap { UTType($0 as String) }
-        let gainMap = source.flatMap {
+        let raw = fileType?.conforms(to: .rawImage) == true
+        let appleGainMap = source.flatMap {
             CGImageSourceCopyAuxiliaryDataInfoAtIndex($0, 0, kCGImageAuxiliaryDataTypeHDRGainMap)
+        } != nil
+        let isoGainMap = source.flatMap {
+            CGImageSourceCopyAuxiliaryDataInfoAtIndex($0, 0, kCGImageAuxiliaryDataTypeISOGainMap)
+        } != nil
+        let gainMap = CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .auxiliaryHDRGainMap: true])
+        let isHDR = headroom > 1.02 || appleGainMap || isoGainMap || gainMap != nil
+        let usableGainMap = !raw && gainMap != nil && headroom > 1.02
+        return ImageTraits(hdr: isHDR, hdrGainMap: usableGainMap, raw: raw, headroom: headroom,
+                           gainMap: usableGainMap ? gainMap : nil)
+    }
+
+    func traits(for data: Data, orientation: CGImagePropertyOrientation) throws -> (CIImage, ImageTraits) {
+        guard let base = CIImage(data: data, options: [.expandToHDR: false]) else {
+            throw FlowError("Photo data cannot be decoded")
         }
-        return (headroom > 1.02 || gainMap != nil, fileType?.conforms(to: .rawImage) == true)
+        let sdr = base.oriented(orientation)
+        guard sdr.extent.isFinite, sdr.extent.width > 0, sdr.extent.height > 0 else {
+            throw FlowError("Photo data has invalid dimensions")
+        }
+        let expanded = CIImage(data: data, options: [.expandToHDR: true])
+        let headroom = max(1.0, expanded?.contentHeadroom ?? 1.0)
+        let source = CGImageSourceCreateWithData(data as CFData, nil)
+        let fileType = source.flatMap { CGImageSourceGetType($0) }.flatMap { UTType($0 as String) }
+        let raw = fileType?.conforms(to: .rawImage) == true
+        let appleGainMap = source.flatMap {
+            CGImageSourceCopyAuxiliaryDataInfoAtIndex($0, 0, kCGImageAuxiliaryDataTypeHDRGainMap)
+        } != nil
+        let isoGainMap = source.flatMap {
+            CGImageSourceCopyAuxiliaryDataInfoAtIndex($0, 0, kCGImageAuxiliaryDataTypeISOGainMap)
+        } != nil
+        let rawGainMap = CIImage(data: data, options: [.auxiliaryHDRGainMap: true])
+        let gainMap = rawGainMap?.oriented(orientation)
+        let isHDR = headroom > 1.02 || appleGainMap || isoGainMap || gainMap != nil
+        let usableGainMap = !raw && gainMap != nil && headroom > 1.02
+        let imageTraits = ImageTraits(hdr: isHDR, hdrGainMap: usableGainMap, raw: raw, headroom: headroom,
+                                      gainMap: usableGainMap ? gainMap : nil)
+        return (sdr, imageTraits)
+    }
+
+    func withHeadroom(_ image: CIImage, _ headroom: Float) -> CIImage {
+        if #available(macOS 26.0, *) {
+            return image.settingContentHeadroom(headroom)
+        }
+        return image
+    }
+
+    func reconstructHDR(sdrEdited: CIImage, traits: ImageTraits, parameters: Parameters) -> CIImage? {
+        guard traits.hdrGainMap, let gainMap = traits.gainMap, traits.headroom > 1.02 else { return nil }
+        let targetHeadroom = max(1.0, traits.headroom * Float(1.0 - parameters.highlightReduction * 0.35))
+        return withHeadroom(sdrEdited.applyingGainMap(gainMap, headroom: targetHeadroom), targetHeadroom)
     }
 
     func reduced(_ image: CIImage, longestSide: CGFloat) -> CIImage {
@@ -107,10 +186,26 @@ struct ImagePipeline {
         return base.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
     }
 
-    func writeJPEG(_ image: CIImage, to url: URL) throws {
-        try context.writeJPEGRepresentation(of: image, to: url, colorSpace: rgb, options: [
+    func writeJPEG(_ image: CIImage, to url: URL, colorSpace: CGColorSpace? = nil, hdrImage: CIImage? = nil) throws {
+        let cs = colorSpace ?? outputColorSpace(for: image)
+        var options: [CIImageRepresentationOption: Any] = [
             CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.92
-        ])
+        ]
+        if let hdrImage {
+            options[.hdrImage] = hdrImage
+        }
+        try context.writeJPEGRepresentation(of: image, to: url, colorSpace: cs, options: options)
+    }
+
+    func writeHEIC(_ image: CIImage, to url: URL, colorSpace: CGColorSpace? = nil, hdrImage: CIImage? = nil) throws {
+        let cs = colorSpace ?? outputColorSpace(for: image)
+        var options: [CIImageRepresentationOption: Any] = [
+            CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.92
+        ]
+        if let hdrImage {
+            options[.hdrImage] = hdrImage
+        }
+        try context.writeHEIFRepresentation(of: image, to: url, format: .RGBA8, colorSpace: cs, options: options)
     }
 
     func metrics(_ image: CIImage) throws -> Metrics {
@@ -120,7 +215,7 @@ struct ImagePipeline {
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
         bytes.withUnsafeMutableBytes { buffer in
             context.render(thumb, toBitmap: buffer.baseAddress!, rowBytes: width * 4,
-                           bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .RGBA8, colorSpace: rgb)
+                           bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .RGBA8, colorSpace: srgb)
         }
         var values = [Double]()
         var clipped = 0
@@ -198,7 +293,7 @@ struct ImagePipeline {
                           shadowLift: shadows, highlightReduction: highlights, vibrance: template.vibrance)
     }
 
-    func analyze(_ image: CIImage, originals: (hdr: Bool, raw: Bool), templates: [Template],
+    func analyze(_ image: CIImage, traits: ImageTraits, templates: [Template],
                  includeBalanced: Bool, forceLandscape: Bool, preview: URL) throws -> Assessment {
         let before = try metrics(image)
         let labels = try labels(image)
@@ -208,7 +303,7 @@ struct ImagePipeline {
                       params: Parameters? = nil, file: URL? = nil) -> Assessment {
             Assessment(decision: decision, reason: reason, terrain: terrain, light: lighting, labels: labels,
                        before: before, after: after, template: template?.id, parameters: params, preview: file?.path,
-                       hdr: originals.hdr, raw: originals.raw)
+                       hdr: traits.hdr, hdrGainMap: traits.hdrGainMap, raw: traits.raw)
         }
         guard let terrain else { return response("skip", "No confident landscape scene label") }
         let needsReview = lighting == "dim" || lighting == "backlit" || before.darkPixels > 0.045
@@ -220,13 +315,21 @@ struct ImagePipeline {
         let template = selectors.first(where: { !$0.terrain.isEmpty }) ?? selectors.first
         guard let template else { return response("needs-template", "No template matches the scene and lighting") }
         let proposed = tune(template, before: before, light: lighting)
+        let targetCS = outputColorSpace(for: image)
         for weight in [1.0, 0.5, 0.25] {
             let params = proposed.scaled(by: weight)
             let output = render(image, params)
             let after = try metrics(output)
             if after.clippedHighlights <= before.clippedHighlights + template.maxAddedHighlightClipping
                 && after.darkPixels <= before.darkPixels + 0.01 {
-                try writeJPEG(reduced(output, longestSide: 1600), to: preview)
+                let sdrPreview = reduced(output, longestSide: 1600)
+                let hdrPreview: CIImage?
+                if let hdrFull = reconstructHDR(sdrEdited: output, traits: traits, parameters: params) {
+                    hdrPreview = withHeadroom(reduced(hdrFull, longestSide: 1600), hdrFull.contentHeadroom)
+                } else {
+                    hdrPreview = nil
+                }
+                try writeJPEG(sdrPreview, to: preview, colorSpace: targetCS, hdrImage: hdrPreview)
                 return response("preview", "Adaptive render passed tonal checks", template: template,
                                 after: after, params: params, file: preview)
             }
@@ -236,7 +339,7 @@ struct ImagePipeline {
 }
 
 extension CGRect {
-    fileprivate var isFinite: Bool {
+    var isFinite: Bool {
         origin.x.isFinite && origin.y.isFinite && width.isFinite && height.isFinite
     }
 }

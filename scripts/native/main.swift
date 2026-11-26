@@ -7,11 +7,13 @@ import SQLite3
 import UniformTypeIdentifiers
 
 typealias JSON = [String: Any]
-let adjustmentIdentifier = "local.mac-photo-workflow"
+let adjustmentIdentifier = "local.jingxu-photos"
+let legacyAdjustmentIdentifiers: Set<String> = ["local.jingxu-photos", "local.mac-photo-workflow"]
 let pendingTitle = "修图 · 待审核"
 let approvedTitle = "修图 · 通过"
 let redoTitle = "修图 · 重修"
-let previewPrefix = "MacPhotoWorkflow-Preview-"
+let previewPrefix = "JingxuPhotos-Preview-"
+let managedPrefixes = ["JingxuPhotos-Preview-", "MacPhotoWorkflow-Preview-"]
 
 func json(_ value: some Encodable) throws -> Any {
     try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
@@ -31,6 +33,18 @@ func wait(_ limit: TimeInterval, _ until: () -> Bool) -> Bool {
 }
 func describe(_ error: Error) -> String { (error as NSError).localizedDescription }
 
+func resourceFilename(_ resource: PHAssetResource) -> String {
+    if #available(macOS 27.0, *) {
+        return resource.filename ?? ""
+    } else {
+        return resource.originalFilename
+    }
+}
+
+func isManagedPreviewName(_ name: String) -> Bool {
+    managedPrefixes.contains { name.hasPrefix($0) }
+}
+
 func photoAccess() throws {
     var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     if status == .notDetermined {
@@ -40,7 +54,7 @@ func photoAccess() throws {
         _ = wait(180) { status != .notDetermined }
     }
     guard status == .authorized else {
-        throw FlowError("Photos access is \(status.rawValue). Allow Mac Photo Workflow in System Settings → Privacy & Security → Photos.")
+        throw FlowError("Photos access is \(status.rawValue). Allow Jingxu Photos in System Settings → Privacy & Security → Photos.")
     }
 }
 
@@ -65,8 +79,39 @@ func album(_ name: String) throws -> PHAssetCollection? {
     return result.firstObject
 }
 
+func sharedAlbum(_ name: String) throws -> PHAssetCollection? {
+    let options = PHFetchOptions()
+    options.predicate = NSPredicate(format: "localizedTitle == %@", name)
+    let result = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumCloudShared, options: options)
+    guard result.count <= 1 else { throw FlowError("Several shared albums have the same name: \(name)") }
+    return result.firstObject
+}
+
+func sharedAlbumsList() -> JSON {
+    let collections = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumCloudShared, options: nil)
+    var entries = [JSON]()
+    for index in 0..<collections.count {
+        let col = collections.object(at: index)
+        let opts = PHFetchOptions()
+        opts.includeAssetSourceTypes = [.typeCloudShared]
+        opts.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        let assets = PHAsset.fetchAssets(in: col, options: opts)
+        entries.append([
+            "title": col.localizedTitle ?? "",
+            "images": assets.count,
+        ])
+    }
+    entries.sort { ($0["title"] as? String ?? "") < ($1["title"] as? String ?? "") }
+    return ["albums": entries]
+}
+
 func asset(_ id: String) -> PHAsset? {
     PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
+}
+func sharedAsset(_ id: String) -> PHAsset? {
+    let opts = PHFetchOptions()
+    opts.includeAssetSourceTypes = [.typeCloudShared]
+    return PHAsset.fetchAssets(withLocalIdentifiers: [id], options: opts).firstObject
 }
 func collectionAssets(_ collection: PHAssetCollection?) -> [PHAsset] {
     guard let collection else { return [] }
@@ -84,12 +129,17 @@ func originalPhoto(_ asset: PHAsset) -> PHAssetResource? {
     PHAssetResource.assetResources(for: asset).first { $0.type == .photo }
 }
 func managedName(_ asset: PHAsset, expected: String) -> Bool {
-    expected.hasPrefix(previewPrefix) && originalPhoto(asset)?.originalFilename == expected
+    guard isManagedPreviewName(expected), let resource = originalPhoto(asset) else { return false }
+    return resourceFilename(resource) == expected
 }
 
 func select(_ request: JSON) throws -> PHFetchResult<PHAsset> {
     let opts = PHFetchOptions()
     opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+    let isShared = (request["sharedAlbum"] as? String) != nil || (request["source"] as? String) == "shared-album"
+    if isShared {
+        opts.includeAssetSourceTypes = [.typeCloudShared]
+    }
     var filters = [NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)]
     if let days = request["days"] as? Int {
         let start = Date().addingTimeInterval(Double(-days) * 86_400)
@@ -98,6 +148,10 @@ func select(_ request: JSON) throws -> PHFetchResult<PHAsset> {
     opts.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: filters)
     if let ids = request["assetIDs"] as? [String] {
         return PHAsset.fetchAssets(withLocalIdentifiers: ids, options: opts)
+    }
+    if let sharedName = request["sharedAlbum"] as? String {
+        guard let selected = try sharedAlbum(sharedName) else { throw FlowError("Shared album not found: \(sharedName)") }
+        return PHAsset.fetchAssets(in: selected, options: opts)
     }
     if let name = request["album"] as? String {
         guard let selected = try album(name) else { throw FlowError("Regular album not found: \(name)") }
@@ -148,7 +202,7 @@ func plan(_ request: JSON, files: Bool) throws -> JSON {
     var metadataWarning: String?
 
     func process(id: String, name: String, source: String, extras: JSON,
-                 read: () throws -> (CIImage, (hdr: Bool, raw: Bool))) {
+                 read: () throws -> (CIImage, ImageTraits)) {
         var metadata = extras
         metadata["id"] = id
         metadata["name"] = name
@@ -156,7 +210,7 @@ func plan(_ request: JSON, files: Bool) throws -> JSON {
         do {
             let (image, traits) = try read()
             let path = dir.appendingPathComponent("\(UUID().uuidString.lowercased()).jpg")
-            let outcome = try pipeline.analyze(image, originals: traits, templates: templates,
+            let outcome = try pipeline.analyze(image, traits: traits, templates: templates,
                                                includeBalanced: balanced, forceLandscape: forceLandscape, preview: path)
             metadata["analysis"] = try json(outcome)
         } catch {
@@ -168,14 +222,17 @@ func plan(_ request: JSON, files: Bool) throws -> JSON {
         for path in paths {
             let url = URL(fileURLWithPath: path)
             process(id: path, name: url.lastPathComponent, source: "file", extras: [:]) {
-                (try pipeline.read(url), try pipeline.characteristics(url))
+                (try pipeline.read(url), try pipeline.traits(for: url))
             }
         }
     } else {
         let selection = try select(request)
         let limit = request["limit"] as? Int ?? 12
+        let sharedName = request["sharedAlbum"] as? String
+        let isShared = sharedName != nil || (request["source"] as? String) == "shared-album"
+        let itemSource = isShared ? "shared-album" : "photos"
         var wechat = Set<String>()
-        if let db = request["db"] as? String {
+        if !isShared, let db = request["db"] as? String {
             do { wechat = try sourceAppIDs(URL(fileURLWithPath: db)) }
             catch { metadataWarning = describe(error) }
         }
@@ -183,25 +240,21 @@ func plan(_ request: JSON, files: Bool) throws -> JSON {
             if items.count >= limit { break }
             let item = selection.object(at: index)
             if item.mediaSubtypes.contains(.photoScreenshot) { skippedScreenshots += 1; continue }
-            if let uuid = item.localIdentifier.split(separator: "/").first?.lowercased(), wechat.contains(uuid) {
+            if !isShared, let uuid = item.localIdentifier.split(separator: "/").first?.lowercased(), wechat.contains(uuid) {
                 skippedWeChat += 1
                 continue
             }
             let resources = PHAssetResource.assetResources(for: item)
-            let name = resources.first { $0.type == .photo }?.originalFilename ?? item.localIdentifier
-            if name.hasPrefix(previewPrefix) { skippedManaged += 1; continue }
+            let photoResource = resources.first { $0.type == .photo } ?? resources.first { $0.type == .fullSizePhoto }
+            let name = photoResource.map(resourceFilename).flatMap { $0.isEmpty ? nil : $0 } ?? item.localIdentifier
+            if isManagedPreviewName(name) { skippedManaged += 1; continue }
             let live = item.mediaSubtypes.contains(.photoLive)
-            let edited = resources.contains { $0.type == .adjustmentData }
-            process(id: item.localIdentifier, name: name, source: "photos",
-                    extras: ["version": version(item), "live": live, "existingEdit": edited]) {
+            let edited = !isShared && resources.contains { $0.type == .adjustmentData }
+            var extras: JSON = ["version": version(item), "live": live, "existingEdit": edited]
+            if let sharedName { extras["sharedAlbum"] = sharedName }
+            process(id: item.localIdentifier, name: name, source: itemSource, extras: extras) {
                 let (data, orientation) = try photoImage(item, network: network)
-                guard let image = CIImage(data: data) else { throw FlowError("Photo data cannot be decoded") }
-                let decodeOptions: [CIImageOption: Any] = [.expandToHDR: true]
-                let expanded = CIImage(data: data, options: decodeOptions)
-                let source = CGImageSourceCreateWithData(data as CFData, nil)
-                let raw = source.flatMap { CGImageSourceGetType($0) }.flatMap { UTType($0 as String) }?.conforms(to: .rawImage) == true
-                let gainMap = source.flatMap { CGImageSourceCopyAuxiliaryDataInfoAtIndex($0, 0, kCGImageAuxiliaryDataTypeHDRGainMap) }
-                return (image.oriented(orientation), ((expanded?.contentHeadroom ?? 1) > 1.02 || gainMap != nil, raw))
+                return try pipeline.traits(for: data, orientation: orientation)
             }
         }
     }
@@ -223,11 +276,14 @@ func publish(_ request: JSON) throws -> JSON {
     let expected = Set(items.compactMap { $0["filename"] as? String })
     let reviewAssets = collectionAssets(pending) + collectionAssets(approved) + collectionAssets(redo)
     for existing in reviewAssets {
-        if let name = originalPhoto(existing)?.originalFilename, expected.contains(name) {
-            if let other = found[name], other.localIdentifier != existing.localIdentifier {
-                throw FlowError("Duplicate managed preview: \(name)")
+        if let resource = originalPhoto(existing) {
+            let name = resourceFilename(resource)
+            if expected.contains(name) {
+                if let other = found[name], other.localIdentifier != existing.localIdentifier {
+                    throw FlowError("Duplicate managed preview: \(name)")
+                }
+                found[name] = existing
             }
-            found[name] = existing
         }
     }
     var result = [JSON]()
@@ -235,7 +291,7 @@ func publish(_ request: JSON) throws -> JSON {
     for item in items {
         let key = try string(item, "key")
         let filename = try string(item, "filename")
-        guard filename.hasPrefix(previewPrefix), filename.hasSuffix(".jpg") else { throw FlowError("Invalid preview filename") }
+        guard isManagedPreviewName(filename), filename.hasSuffix(".jpg") else { throw FlowError("Invalid preview filename") }
         if let known = item["previewID"] as? String {
             guard let existing = asset(known), managedName(existing, expected: filename) else {
                 throw FlowError("An existing preview for \(key) is missing. Create a new plan to republish it.")
@@ -286,7 +342,9 @@ func review(_ request: JSON) throws -> JSON {
 func editingInput(_ item: PHAsset, network: Bool) throws -> PHContentEditingInput {
     let options = PHContentEditingInputRequestOptions()
     options.isNetworkAccessAllowed = network
-    options.canHandleAdjustmentData = { $0.formatIdentifier == adjustmentIdentifier && $0.formatVersion == "1" }
+    options.canHandleAdjustmentData = {
+        legacyAdjustmentIdentifiers.contains($0.formatIdentifier) && $0.formatVersion == "1"
+    }
     var done = false
     var input: PHContentEditingInput?
     let request = item.requestContentEditingInput(with: options) { data, _ in
@@ -299,7 +357,7 @@ func editingInput(_ item: PHAsset, network: Bool) throws -> PHContentEditingInpu
     return input
 }
 func editKey(_ input: PHContentEditingInput) -> String? {
-    guard let adjustment = input.adjustmentData, adjustment.formatIdentifier == adjustmentIdentifier,
+    guard let adjustment = input.adjustmentData, legacyAdjustmentIdentifiers.contains(adjustment.formatIdentifier),
           let values = (try? JSONSerialization.jsonObject(with: adjustment.data)) as? JSON else { return nil }
     return values["key"] as? String
 }
@@ -319,14 +377,42 @@ func rejectHDRMovie(_ item: PHAsset, network: Bool, scratch: URL) throws {
     }
     guard wait(40, { complete }) else { throw FlowError("Could not inspect the Live Photo video") }
     if let problem { throw problem }
-    let track = AVURLAsset(url: url).tracks(withMediaType: .video).first
-    guard let description = track?.formatDescriptions.first else { throw FlowError("Live Photo video format is unknown") }
-    let format = description as! CMFormatDescription
+    let avAsset = AVURLAsset(url: url)
+    var formatResult: Result<CMFormatDescription, Error>?
+    Task {
+        do {
+            let tracks = try await avAsset.loadTracks(withMediaType: .video)
+            guard let track = tracks.first else {
+                throw FlowError("Live Photo video track is missing")
+            }
+            let descriptions = try await track.load(.formatDescriptions)
+            guard let format = descriptions.first else {
+                throw FlowError("Live Photo video format is unknown")
+            }
+            DispatchQueue.main.async { formatResult = .success(format) }
+        } catch {
+            DispatchQueue.main.async { formatResult = .failure(error) }
+        }
+    }
+    guard wait(15, { formatResult != nil }), let formatResult else {
+        throw FlowError("Timed out reading Live Photo video format")
+    }
+    let format = try formatResult.get()
     let transfer = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String ?? ""
     let subType = CMFormatDescriptionGetMediaSubType(format)
-    if transfer.contains("HLG") || transfer.contains("2084") || [0x64766831, 0x64766865].contains(subType) {
+    // dvh1, dvhe, dav1, dva1, dvav
+    let dolbySubTypes: Set<FourCharCode> = [0x64766831, 0x64766865, 0x64617631, 0x64766131, 0x64766176]
+    if transfer.contains("HLG") || transfer.contains("2084") || dolbySubTypes.contains(subType) {
         throw FlowError("HDR Live Photo video is protected from SDR writeback")
     }
+}
+
+func imageProperties(at url: URL) -> [String: Any] {
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any] else {
+        return [:]
+    }
+    return props
 }
 
 func checked(_ before: CIImage, after: CIImage, pipeline: ImagePipeline, cap: Double) throws {
@@ -338,31 +424,183 @@ func checked(_ before: CIImage, after: CIImage, pipeline: ImagePipeline, cap: Do
     }
 }
 
-func applyOne(_ request: JSON, network: Bool, scratch: URL) throws -> JSON {
+func writeAssetResource(_ resource: PHAssetResource, to url: URL, network: Bool) throws {
+    let options = PHAssetResourceRequestOptions()
+    options.isNetworkAccessAllowed = network
+    var complete = false
+    var problem: Error?
+    PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options) { error in
+        DispatchQueue.main.async { problem = error; complete = true }
+    }
+    guard wait(60, { complete }) else { throw FlowError("Timed out reading asset resource") }
+    if let problem { throw problem }
+}
+
+func cloneSharedAsset(_ shared: PHAsset, targetAlbumTitle: String, network: Bool, scratch: URL) throws -> PHAsset {
+    let resources = PHAssetResource.assetResources(for: shared)
+    let photoRes = resources.first { $0.type == .photo } ?? resources.first { $0.type == .fullSizePhoto }
+    let videoRes = shared.mediaSubtypes.contains(.photoLive)
+        ? (resources.first { $0.type == .pairedVideo } ?? resources.first { $0.type == .fullSizePairedVideo })
+        : nil
+
+    let tag = UUID().uuidString.lowercased()
+    var photoURL: URL?
+    var photoName = "SharedPhoto-\(tag).jpg"
+    var videoURL: URL?
+    var videoName: String?
+
+    defer {
+        if let photoURL { try? FileManager.default.removeItem(at: photoURL) }
+        if let videoURL { try? FileManager.default.removeItem(at: videoURL) }
+    }
+
+    if let photoRes {
+        let origName = resourceFilename(photoRes)
+        let ext = origName.isEmpty ? "jpg" : (URL(fileURLWithPath: origName).pathExtension.isEmpty ? "jpg" : URL(fileURLWithPath: origName).pathExtension)
+        let dest = scratch.appendingPathComponent("shared-photo-\(tag).\(ext)")
+        if (try? writeAssetResource(photoRes, to: dest, network: network)) != nil,
+           FileManager.default.fileExists(atPath: dest.path) {
+            photoURL = dest
+            if !origName.isEmpty { photoName = origName }
+        }
+    }
+    if photoURL == nil {
+        let (data, _) = try photoImage(shared, network: network)
+        let ext: String
+        if let src = CGImageSourceCreateWithData(data as CFData, nil),
+           let typeID = CGImageSourceGetType(src) as String?,
+           let utType = UTType(typeID),
+           let preferred = utType.preferredFilenameExtension {
+            ext = preferred
+        } else {
+            ext = "jpg"
+        }
+        let dest = scratch.appendingPathComponent("shared-photo-\(tag).\(ext)")
+        try data.write(to: dest, options: .atomic)
+        photoURL = dest
+        photoName = "SharedPhoto-\(tag).\(ext)"
+    }
+    if let videoRes {
+        let origVName = resourceFilename(videoRes)
+        let vExt = origVName.isEmpty ? "mov" : (URL(fileURLWithPath: origVName).pathExtension.isEmpty ? "mov" : URL(fileURLWithPath: origVName).pathExtension)
+        let vDest = scratch.appendingPathComponent("shared-video-\(tag).\(vExt)")
+        if (try? writeAssetResource(videoRes, to: vDest, network: network)) != nil,
+           FileManager.default.fileExists(atPath: vDest.path) {
+            videoURL = vDest
+            videoName = origVName.isEmpty ? "SharedVideo-\(tag).\(vExt)" : origVName
+        }
+    }
+
+    guard let readyPhotoURL = photoURL else {
+        throw FlowError("Could not download shared album photo for cloning")
+    }
+    let existingTargetAlbum = try album(targetAlbumTitle)
+    var createdID: String?
+    try changes {
+        let creator = PHAssetCreationRequest.forAsset()
+        creator.creationDate = shared.creationDate
+        creator.location = shared.location
+        let pOpts = PHAssetResourceCreationOptions()
+        pOpts.originalFilename = photoName
+        creator.addResource(with: .photo, fileURL: readyPhotoURL, options: pOpts)
+        if let readyVideoURL = videoURL, let readyVideoName = videoName {
+            let vOpts = PHAssetResourceCreationOptions()
+            vOpts.originalFilename = readyVideoName
+            creator.addResource(with: .pairedVideo, fileURL: readyVideoURL, options: vOpts)
+        }
+        if let placeholder = creator.placeholderForCreatedAsset {
+            createdID = placeholder.localIdentifier
+            let colReq = existingTargetAlbum.flatMap { PHAssetCollectionChangeRequest(for: $0) }
+                ?? PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: targetAlbumTitle)
+            colReq.addAssets([placeholder] as NSArray)
+        }
+    }
+    guard let createdID, let cloned = asset(createdID) else {
+        throw FlowError("Shared album photo could not be imported into the personal library")
+    }
+    return cloned
+}
+
+func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: inout String?) throws -> JSON {
     let key = try string(request, "key")
-    guard let original = asset(try string(request, "id")) else { throw FlowError("Original asset is missing") }
+    let source = (request["source"] as? String) ?? "photos"
+    let isShared = source == "shared-album"
+    let sharedAlbumTitle = request["sharedAlbum"] as? String
+    let targetAlbumTitle = isShared ? (sharedAlbumTitle.map { "共享修图 · \($0)" } ?? "共享修图") : nil
     let previewID = try string(request, "previewID")
     let filename = try string(request, "filename")
     let parameters = try decode(Parameters.self, request["parameters"])
     try parameters.validated()
     let (pending, approved, redo) = try reviewAlbums()
-    let resources = PHAssetResource.assetResources(for: original)
-    let alreadyEdited = resources.contains { $0.type == .adjustmentData }
-    if alreadyEdited {
-        if editKey(try editingInput(original, network: network)) == key {
-            return ["key": key, "status": "applied", "recovered": true]
+
+    let original: PHAsset
+    if isShared {
+        if let existingImportID = request["importedAssetID"] as? String, let imported = asset(existingImportID) {
+            trackedImportID = existingImportID
+            if PHAssetResource.assetResources(for: imported).contains(where: { $0.type == .adjustmentData }) {
+                if editKey(try editingInput(imported, network: network)) == key {
+                    var res: JSON = ["key": key, "status": "applied", "recovered": true, "importedAssetID": existingImportID]
+                    if let targetAlbumTitle { res["targetAlbum"] = targetAlbumTitle }
+                    return res
+                }
+                throw FlowError("An existing edits stack on the imported shared copy is protected")
+            }
+            guard let preview = asset(previewID), managedName(preview, expected: filename),
+                  !PHAssetResource.assetResources(for: preview).contains(where: { $0.type == .adjustmentData }),
+                  memberIDs(approved).contains(previewID), !memberIDs(redo).contains(previewID)
+            else { throw FlowError("Preview must be in the approval album only") }
+            original = imported
+        } else {
+            guard let shared = sharedAsset(try string(request, "id")) else {
+                throw FlowError("Original shared album asset is missing")
+            }
+            guard let preview = asset(previewID), managedName(preview, expected: filename),
+                  !PHAssetResource.assetResources(for: preview).contains(where: { $0.type == .adjustmentData }),
+                  memberIDs(approved).contains(previewID), !memberIDs(redo).contains(previewID)
+            else { throw FlowError("Preview must be in the approval album only") }
+            guard version(shared) == (request["version"] as? String) else {
+                throw FlowError("Shared album photo changed after the plan; start a new plan")
+            }
+            let requestHDR = request["hdr"] as? Bool == true
+            let requestHDRGainMap = request["hdrGainMap"] as? Bool == true
+            guard request["raw"] as? Bool != true else {
+                throw FlowError("RAW photos are preview-only and will not be modified automatically")
+            }
+            guard !requestHDR || requestHDRGainMap else {
+                throw FlowError("Non-gain-map HDR photos are preview-only")
+            }
+            let cloned = try cloneSharedAsset(shared, targetAlbumTitle: targetAlbumTitle ?? "共享修图", network: network, scratch: scratch)
+            trackedImportID = cloned.localIdentifier
+            original = cloned
         }
-        throw FlowError("An existing edits stack is protected")
+    } else {
+        guard let personal = asset(try string(request, "id")) else { throw FlowError("Original asset is missing") }
+        let resources = PHAssetResource.assetResources(for: personal)
+        let alreadyEdited = resources.contains { $0.type == .adjustmentData }
+        if alreadyEdited {
+            if editKey(try editingInput(personal, network: network)) == key {
+                return ["key": key, "status": "applied", "recovered": true]
+            }
+            throw FlowError("An existing edits stack is protected")
+        }
+        guard let preview = asset(previewID), managedName(preview, expected: filename),
+              !PHAssetResource.assetResources(for: preview).contains(where: { $0.type == .adjustmentData }),
+              memberIDs(approved).contains(previewID), !memberIDs(redo).contains(previewID)
+        else { throw FlowError("Preview must be in the approval album only") }
+        guard version(personal) == (request["version"] as? String) else {
+            throw FlowError("Original changed after the plan; start a new plan")
+        }
+        original = personal
     }
-    guard let preview = asset(previewID), managedName(preview, expected: filename),
-          !PHAssetResource.assetResources(for: preview).contains(where: { $0.type == .adjustmentData }),
-          memberIDs(approved).contains(previewID), !memberIDs(redo).contains(previewID)
-    else { throw FlowError("Preview must be in the approval album only") }
-    guard version(original) == (request["version"] as? String) else {
-        throw FlowError("Original changed after the plan; start a new plan")
+
+    guard let preview = asset(previewID) else { throw FlowError("Preview asset is missing") }
+    let requestHDR = request["hdr"] as? Bool == true
+    let requestHDRGainMap = request["hdrGainMap"] as? Bool == true
+    guard request["raw"] as? Bool != true else {
+        throw FlowError("RAW photos are preview-only and will not be modified automatically")
     }
-    guard request["hdr"] as? Bool != true, request["raw"] as? Bool != true else {
-        throw FlowError("HDR and RAW are preview-only")
+    guard !requestHDR || requestHDRGainMap else {
+        throw FlowError("Non-gain-map HDR photos are preview-only")
     }
     let cap = request["clippingCap"] as? Double ?? 0
     guard (0...0.006).contains(cap) else { throw FlowError("Invalid clipping limit") }
@@ -373,12 +611,18 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL) throws -> JSON {
     output.adjustmentData = PHAdjustmentData(formatIdentifier: adjustmentIdentifier, formatVersion: "1", data: adjustment)
     var stillOutputURL: URL?
     var committed = false
+    var preservedHDR = false
     defer {
         if !committed, let stillOutputURL { try? FileManager.default.removeItem(at: stillOutputURL) }
     }
     if original.mediaSubtypes.contains(.photoLive) {
+        guard let origStillURL = input.fullSizeImageURL else { throw FlowError("Full-resolution Live Photo still unavailable") }
+        let traits = try pipeline.traits(for: origStillURL)
+        guard !traits.raw else { throw FlowError("RAW Live Photo is preview-only") }
+        guard !traits.hdr || traits.hdrGainMap else {
+            throw FlowError("Non-gain-map HDR Live Photo still is protected from SDR writeback")
+        }
         guard let live = PHLivePhotoEditingContext(livePhotoEditingInput: input) else { throw FlowError("Live Photo context unavailable") }
-        guard live.fullSizeImage.contentHeadroom <= 1.02 else { throw FlowError("HDR Live Photo still is protected") }
         try rejectHDRMovie(original, network: network, scratch: scratch)
         try checked(live.fullSizeImage, after: pipeline.render(live.fullSizeImage, parameters), pipeline: pipeline, cap: cap)
         live.frameProcessor = { frame, _ in pipeline.render(frame.image, parameters) }
@@ -388,15 +632,67 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL) throws -> JSON {
         }
         guard wait(90, { result != nil }), let result else { live.cancel(); throw FlowError("Live Photo render timed out") }
         try result.get()
+        if traits.hdrGainMap {
+            let renderURL = output.renderedContentURL
+            var mergedProps = imageProperties(at: renderURL)
+            let expectedWidth = mergedProps[kCGImagePropertyPixelWidth as String] as? Int ?? 0
+            let expectedHeight = mergedProps[kCGImagePropertyPixelHeight as String] as? Int ?? 0
+            if mergedProps[kCGImagePropertyMakerAppleDictionary as String] == nil {
+                let origProps = imageProperties(at: origStillURL)
+                if let maker = origProps[kCGImagePropertyMakerAppleDictionary as String] {
+                    mergedProps[kCGImagePropertyMakerAppleDictionary as String] = maker
+                }
+            }
+            mergedProps[kCGImagePropertyOrientation as String] = 1
+            let origSDR = try pipeline.read(origStillURL)
+            let sdrEdited = pipeline.render(origSDR, parameters)
+            guard Int(sdrEdited.extent.width.rounded()) == expectedWidth,
+                  Int(sdrEdited.extent.height.rounded()) == expectedHeight else {
+                throw FlowError("HDR Live Photo dimensions did not match the rendered still; aborted to protect HDR")
+            }
+            guard let hdrEdited = pipeline.reconstructHDR(sdrEdited: sdrEdited, traits: traits, parameters: parameters) else {
+                throw FlowError("Could not reconstruct HDR gain map for Live Photo")
+            }
+            let targetCS = pipeline.outputColorSpace(for: origSDR)
+            try pipeline.writeJPEG(sdrEdited.settingProperties(mergedProps), to: renderURL, colorSpace: targetCS, hdrImage: hdrEdited)
+            guard let verified = CIImage(contentsOf: renderURL, options: [.expandToHDR: true]),
+                  verified.contentHeadroom > 1.02 else {
+                throw FlowError("Rendered Live Photo still failed HDR headroom verification")
+            }
+            preservedHDR = true
+        }
     } else {
         guard let url = input.fullSizeImageURL else { throw FlowError("Full-resolution original unavailable") }
-        let traits = try pipeline.characteristics(url)
-        guard !traits.hdr && !traits.raw else { throw FlowError("HDR and RAW are preview-only") }
+        let traits = try pipeline.traits(for: url)
+        guard !traits.raw else { throw FlowError("RAW photos are preview-only and will not be modified automatically") }
+        guard !traits.hdr || traits.hdrGainMap else { throw FlowError("Non-gain-map HDR photos are preview-only") }
         let before = try pipeline.read(url)
         let rendered = pipeline.render(before, parameters)
         try checked(before, after: rendered, pipeline: pipeline, cap: cap)
-        stillOutputURL = output.renderedContentURL
-        try pipeline.writeJPEG(rendered, to: output.renderedContentURL)
+        var props = imageProperties(at: url)
+        props[kCGImagePropertyOrientation as String] = 1
+        let renderedWithProps = rendered.settingProperties(props)
+        let targetCS = pipeline.outputColorSpace(for: before)
+        let hdrEdited = pipeline.reconstructHDR(sdrEdited: rendered, traits: traits, parameters: parameters)
+        if traits.hdrGainMap && hdrEdited == nil {
+            throw FlowError("Could not reconstruct HDR gain map")
+        }
+        if output.supportedRenderedContentTypes.contains(.heic),
+           let heicURL = try? output.renderedContentURL(for: .heic) {
+            stillOutputURL = heicURL
+            try pipeline.writeHEIC(renderedWithProps, to: heicURL, colorSpace: targetCS, hdrImage: hdrEdited)
+        } else {
+            stillOutputURL = output.renderedContentURL
+            try pipeline.writeJPEG(renderedWithProps, to: output.renderedContentURL, colorSpace: targetCS, hdrImage: hdrEdited)
+        }
+        if traits.hdrGainMap {
+            guard let checkURL = stillOutputURL,
+                  let verified = CIImage(contentsOf: checkURL, options: [.expandToHDR: true]),
+                  verified.contentHeadroom > 1.02 else {
+                throw FlowError("Rendered still failed HDR headroom verification")
+            }
+            preservedHDR = true
+        }
     }
     guard let latest = asset(original.localIdentifier), version(latest) == version(original),
           !PHAssetResource.assetResources(for: latest).contains(where: { $0.type == .adjustmentData })
@@ -412,14 +708,27 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL) throws -> JSON {
         if removePending, let pending { PHAssetCollectionChangeRequest(for: pending)?.removeAssets([preview] as NSArray) }
     }
     committed = true
-    return ["key": key, "status": "applied", "live": original.mediaSubtypes.contains(.photoLive)]
+    var response: JSON = [
+        "key": key,
+        "status": "applied",
+        "live": original.mediaSubtypes.contains(.photoLive),
+        "hdrPreserved": preservedHDR,
+    ]
+    if let trackedImportID { response["importedAssetID"] = trackedImportID }
+    if let targetAlbumTitle { response["targetAlbum"] = targetAlbumTitle }
+    return response
 }
 
 func apply(_ request: JSON, scratch: URL) -> JSON {
     let items = (request["items"] as? [JSON]) ?? []
     let results: [JSON] = items.map { row in
-        do { return try applyOne(row, network: request["network"] as? Bool == true, scratch: scratch) }
-        catch { return ["key": row["key"] ?? "", "status": "blocked", "reason": describe(error)] }
+        var trackedImportID = row["importedAssetID"] as? String
+        do { return try applyOne(row, network: request["network"] as? Bool == true, scratch: scratch, trackedImportID: &trackedImportID) }
+        catch {
+            var out: JSON = ["key": row["key"] ?? "", "status": "blocked", "reason": describe(error)]
+            if let trackedImportID { out["importedAssetID"] = trackedImportID }
+            return out
+        }
     }
     return ["items": results]
 }
@@ -522,13 +831,33 @@ func archive(_ request: JSON) throws -> JSON {
     return result
 }
 
+func filterEligibleIncrementalIDs(_ ids: [String]) -> [String] {
+    guard !ids.isEmpty else { return [] }
+    let opts = PHFetchOptions()
+    opts.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+    let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: opts)
+    var eligible = [String]()
+    for i in 0..<fetched.count {
+        let item = fetched.object(at: i)
+        if item.mediaSubtypes.contains(.photoScreenshot) { continue }
+        let resources = PHAssetResource.assetResources(for: item)
+        if let photoRes = resources.first(where: { $0.type == .photo }),
+           isManagedPreviewName(resourceFilename(photoRes)) {
+            continue
+        }
+        eligible.append(item.localIdentifier)
+    }
+    return eligible
+}
+
 func incremental(_ request: JSON) throws -> JSON {
     let library = PHPhotoLibrary.shared()
     let before = library.currentChangeToken
     let encoded = try NSKeyedArchiver.archivedData(withRootObject: before, requiringSecureCoding: true).base64EncodedString()
     guard let saved = request["cursor"] as? String else {
         let initial = try select(request)
-        return ["cursor": encoded, "changed": (0..<initial.count).map { initial.object(at: $0).localIdentifier }, "removed": []]
+        let ids = (0..<initial.count).map { initial.object(at: $0).localIdentifier }
+        return ["cursor": encoded, "changed": filterEligibleIncrementalIDs(ids), "removed": []]
     }
     guard let data = Data(base64Encoded: saved),
           let token = try NSKeyedUnarchiver.unarchivedObject(ofClass: PHPersistentChangeToken.self, from: data) else {
@@ -548,7 +877,7 @@ func incremental(_ request: JSON) throws -> JSON {
             removed.insert(id)
         }
     }
-    return ["cursor": encoded, "changed": changed.sorted(), "removed": removed.sorted()]
+    return ["cursor": encoded, "changed": filterEligibleIncrementalIDs(changed.sorted()), "removed": removed.sorted()]
 }
 
 func dispatch(_ request: JSON, scratch: URL) throws -> JSON {
@@ -559,6 +888,7 @@ func dispatch(_ request: JSON, scratch: URL) throws -> JSON {
     }
     switch action {
     case "doctor": return ["photos": "authorized"]
+    case "shared-albums": return sharedAlbumsList()
     case "incremental": return try incremental(request)
     case "photos": return try plan(request, files: false)
     case "archive": return try archive(request)

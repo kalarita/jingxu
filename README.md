@@ -2,11 +2,11 @@
 
 <img src="assets/jingxu-icon.png" alt="景序图标：两张叠放的山景照片" width="128" height="128">
 
-一个面向 macOS 的照片整理与修图工具。可以通过 Codex Skill、命令行或 Alfred 使用。它用 Apple Vision 在本地识别风景场景，结合每张照片的光线选择修图模板，再用 Core Image 生成供审核的预览。
+一个面向 macOS 15+ 的本地照片整理与自然修图工具。遵循开放 Agent Skills 规范，可通过 Codex、Claude Code、Antigravity、Cursor、Gemini CLI、命令行或 Alfred 使用。它用 Apple Vision 在本地识别风景场景，结合每张照片的光线选择修图模板，再用 Core Image 保留 **Display P3 广色域**与 **HDR Gain Map** 生成审核预览，并在你确认后非破坏性写回 Apple Photos。
 
 ## 快速开始
 
-需要 macOS 15 或更新版本，以及可用的 Xcode Command Line Tools。工具会在首次运行时用本机 Swift 编译照片助手。
+需要 **macOS 15.0 或更新版本**，以及可用的 Xcode Command Line Tools。工具会在首次运行时用本机 Swift 编译照片助手。
 
 ```sh
 ./scripts/photo doctor
@@ -15,15 +15,38 @@
 
 `plan` 会返回任务 ID、预览路径和处理报告。光线已经均衡的照片可能跳过，可以用 `--include-balanced` 主动生成预览。文件模式适合验证分类和修图，运行时保留源文件。
 
-要在 Codex 使用，将仓库中受 Git 跟踪的文件放到 Codex 的 `skills/mac-photo-workflow` 目录。以下命令从仓库根目录运行，目标目录已存在时会停止。
+## 多 Agent 安装（推荐软链接）
+
+本仓库同时兼容主流 Agent 的 Skills 机制。如果你在 Mac 上同时使用多个 Agent，**强烈建议用软链接（`ln -s`）指向同一份源码目录**，避免多份副本版本漂移导致反复重编译并触发 macOS Photos 权限重新授权。
+
+从仓库根目录运行：
 
 ```sh
-skill_dir="${CODEX_HOME:-$HOME/.codex}/skills/mac-photo-workflow"
-mkdir -p "$(dirname "$skill_dir")"
-mkdir "$skill_dir" && git archive HEAD | tar -x -C "$skill_dir"
+repo_dir="$(pwd)"
+
+# 通用开放标准（Antigravity / Gemini CLI / OpenCode 等）
+mkdir -p "$HOME/.agents/skills"
+ln -sfn "$repo_dir" "$HOME/.agents/skills/jingxu-photos"
+
+# 按需链接到你使用的其他 Agent
+# Codex
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
+ln -sfn "$repo_dir" "${CODEX_HOME:-$HOME/.codex}/skills/jingxu-photos"
+
+# Claude Code
+mkdir -p "$HOME/.claude/skills"
+ln -sfn "$repo_dir" "$HOME/.claude/skills/jingxu-photos"
+
+# Cursor
+mkdir -p "$HOME/.cursor/skills"
+ln -sfn "$repo_dir" "$HOME/.cursor/skills/jingxu-photos"
+
+# Antigravity 全局配置目录（可选）
+mkdir -p "$HOME/.gemini/config/skills"
+ln -sfn "$repo_dir" "$HOME/.gemini/config/skills/jingxu-photos"
 ```
 
-安装后可调用 `$mac-photo-workflow`，例如「分析最近三天的风景照，先生成本地预览」。
+安装后即可在对应 Agent 中触发（例如在 Codex 用 `$jingxu-photos`，或在各 Agent 中直接说「分析最近三天的风景照，先生成本地预览」）。如果 Agent 默认开启 OS 沙箱，首次编译及访问 Apple Photos 时需要在宿主权限下批准执行。
 
 ## Apple Photos 工作流
 
@@ -34,7 +57,7 @@ mkdir "$skill_dir" && git archive HEAD | tar -x -C "$skill_dir"
 ./scripts/photo publish JOB --commit
 ```
 
-首次访问图库时，macOS 可能要求授权 **Mac Photo Workflow**。用返回的任务 ID 替换 `JOB`。发布后的预览会进入 **修图 · 待审核**。开启 iCloud 照片时，可以在 iPhone 上查看。把满意的预览加入 **修图 · 通过**，把需要调整的加入 **修图 · 重修**。
+首次访问图库时，macOS 可能要求授权 **Jingxu Photos**。用返回的任务 ID 替换 `JOB`。发布后的预览会进入 **修图 · 待审核**（HDR 照片的预览同样保留 HDR Gain Map）。开启 iCloud 照片时，可以在 iPhone 上直接查看真实 HDR 效果，把满意的预览加入 **修图 · 通过**，把需要调整的加入 **修图 · 重修**。
 
 ```sh
 ./scripts/photo review JOB
@@ -42,36 +65,54 @@ mkdir "$skill_dir" && git archive HEAD | tar -x -C "$skill_dir"
 ./scripts/photo apply JOB --commit
 ```
 
-提交时会检查审核相簿、原照版本和已有编辑。已提交的编辑可以用 `revert JOB --item N --commit` 撤销。HDR 和 RAW 目前只生成预览；Live Photo 在相簿中用静态预览审核。工具支持对通过检查的 SDR Live Photo 写回。
+提交时会检查审核相簿、原照版本和已有编辑，写回完全非破坏性，随时可用 `revert JOB --item N --commit` 撤销：
 
-`archive --days 7 --wechat` 可以预演截图和有明确微信来源标记的图片归档，传入 `--commit` 后才会添加到相簿。微信来源依赖系统照片数据库中的可用字段。
+- **静态 SDR / Gain Map HDR 照片**（iPhone Smart HDR HEIC/JPEG）：保留 Display P3 色域与 HDR Gain Map 写回（优先 HEIC，回退 JPEG）。
+- **Live Photo**：支持 SDR 配对视频 + SDR/Gain Map HDR 静态帧保真写回（动图与 HDR 静态帧同时保留）；HLG / PQ / Dolby Vision HDR 配对视频仍受保护，不降级写回。
+- **RAW / ProRAW 与非 Gain Map HDR**：保持只生成预览，不做自动修改写回。
+
+日常整理与维护命令：
+
+```sh
+./scripts/photo shared-albums                                    # 列出可用的 iCloud 共享相簿
+./scripts/photo plan --shared-album "家庭旅行" --allow-download   # 扫描共享相簿并按模板生成预览（审核通过后 apply 时自动复制到个人图库「共享修图 · 家庭旅行」并无损写回）
+./scripts/photo archive --days 7 --wechat                        # 预演截图与微信图片归档（加 --commit 执行）
+./scripts/photo cleanup JOB --commit                             # 删除 Apple Photos 中本任务发布的审核预览
+./scripts/photo jobs                                             # 查看本地历史任务与磁盘占用
+./scripts/photo prune --days 14                                  # 预演清理 14 天前的本地缓存（加 --commit 执行）
+./scripts/photo template remove TEMPLATE_ID                      # 删除自定义模板
+```
 
 ## Alfred
 
+需要 **Alfred 5.5+ Powerpack**（使用了 Image View 视图与 Universal Action）。
+
 ```sh
 /usr/bin/python3 scripts/build-alfred-workflow.py
-open dist/mac-photo-workflow.alfredworkflow
+open dist/jingxu-photos.alfredworkflow
 ```
 
-导入工作流后，在 Finder 选中一张图片并运行 Universal Action **Mac Photo Workflow — 查看修图预览**。需要 Alfred Powerpack。工作流默认查找安装在 `~/.codex/skills/mac-photo-workflow` 下的 Skill。使用其他位置时，可把工作流环境变量 `PHOTO_SKILL_COMMAND` 设为 `scripts/photo` 的绝对路径。
+导入工作流后，在 Finder 选中一张图片并运行 Universal Action **景序 — 查看修图预览**。工作流会自动按优先级查找 `~/.agents/skills/jingxu-photos`、`~/.codex/skills/jingxu-photos`、`~/.claude/skills/jingxu-photos`、`~/.cursor/skills/jingxu-photos` 和 `~/.gemini/config/skills/jingxu-photos`（也兼容旧目录名 `mac-photo-workflow`）。如需指定自定义位置，可将环境变量 `JINGXU_PHOTOS_COMMAND` 设为 `scripts/photo` 的绝对路径。
 
 ## 目录
 
 | 路径 | 用途 |
 | --- | --- |
-| [SKILL.md](SKILL.md) | Codex Skill 入口 |
-| [scripts/workflow.py](scripts/workflow.py) | 命令行入口、任务状态和审核流转 |
-| [scripts/native/](scripts/native/) | Swift 照片助手，包含 PhotoKit、Vision 和 Core Image 实现 |
+| [SKILL.md](SKILL.md) | 跨 Agent Skill 入口 |
+| [scripts/workflow.py](scripts/workflow.py) | 命令行入口、任务状态、缓存清理与审核流转 |
+| [scripts/native/](scripts/native/) | Swift 照片助手（PhotoKit、Vision、Core Image Display P3 & HDR Gain Map） |
 | [assets/templates.json](assets/templates.json) | 内置修图模板 |
 | [alfred/info.plist](alfred/info.plist) | Alfred 工作流源码 |
 | [references/](references/) | 运行说明和模板格式 |
 
-图库助手、任务记录和预览默认存放在 `~/Library/Application Support/Mac Photo Workflow/`，可通过 `MAC_PHOTO_WORKFLOW_STATE` 指向独立目录。分类和渲染在本地执行。只有显式发布的审核预览才会进入系统图库，并随已有的 iCloud 照片配置同步。
+图库助手、任务记录和本地预览默认存放在 `~/Library/Application Support/Jingxu Photos/`，可通过 `JINGXU_PHOTOS_STATE`（兼容旧变量 `MAC_PHOTO_WORKFLOW_STATE`）指向独立目录。分类和渲染均在本地执行，只有显式发布的审核预览才会进入系统图库，并随已有的 iCloud 照片配置同步。
 
 ## 验证
 
 ```sh
 /usr/bin/python3 tests/smoke_review.py
+/usr/bin/python3 tests/test_hdr_pipeline.py
 ```
 
-该命令在临时目录中模拟图库操作，检查预览被替换时拒绝发布、审核冲突时拒绝写回、重复运行只写回一次，以及撤销和清理。真实图库联调需要 macOS 和照片访问权限。用 `doctor` 和本地文件模式可以先验证 Swift 构建、Vision 分类和预览渲染。
+- `smoke_review.py` 在临时目录中模拟图库操作，检查预览篡改拦截、Gain Map HDR 放行、RAW/非 Gain Map HDR 拦截、审核冲突、`replan` 不截断、增量重试上限、一次性写回、撤销、图库清理与本地缓存清理。
+- `test_hdr_pipeline.py` 编译真实原生助手，合成 Display P3 SDR 与 Display P3 + ISO Gain Map HDR 测试图，端到端验证预览保留 Display P3 色域与 HDR Gain Map（`contentHeadroom > 1.5`）。

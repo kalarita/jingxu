@@ -3,21 +3,21 @@
 <plist version="1.0">
 <dict>
 	<key>bundleid</key>
-	<string>local.mac-photo-workflow.alfred</string>
+	<string>local.jingxu-photos.alfred</string>
 	<key>name</key>
-	<string>Mac Photo Workflow</string>
+	<string>景序 · Jingxu Photos</string>
 	<key>description</key>
-	<string>Locally enhance a selected Finder image and preview it in Alfred.</string>
+	<string>Locally enhance a selected Finder image (preserving Display P3 &amp; HDR Gain Map) and preview it in Alfred.</string>
 	<key>createdby</key>
 	<string></string>
 	<key>disabled</key>
 	<false/>
 	<key>version</key>
-	<string>1.0</string>
+	<string>2.0</string>
 	<key>webaddress</key>
 	<string></string>
 	<key>readme</key>
-	<string>在 Finder 选中图片并运行 Universal Action「Mac Photo Workflow — 查看修图预览」。需要已安装 mac-photo-workflow Skill。输出本地预览；源文件保留原样。</string>
+	<string>在 Finder 选中图片并运行 Universal Action「景序 — 查看修图预览」。需要 Alfred 5.5+ Powerpack 和已安装的 jingxu-photos Skill（自动探测 ~/.agents、~/.codex、~/.claude、~/.cursor、~/.gemini 等目录，或通过环境变量 JINGXU_PHOTOS_COMMAND 指定 scripts/photo 路径）。输出本地预览；源文件保留原样。</string>
 	<key>objects</key>
 	<array>
 		<dict>
@@ -36,7 +36,7 @@
 					<string>+public.image</string>
 				</array>
 				<key>name</key>
-				<string>Mac Photo Workflow — 查看修图预览</string>
+				<string>景序 — 查看修图预览</string>
 			</dict>
 		</dict>
 		<dict>
@@ -75,8 +75,41 @@
 				<integer>0</integer>
 				<key>script</key>
 				<string>set -eu
-command=${PHOTO_SKILL_COMMAND:-"$HOME/.codex/skills/mac-photo-workflow/scripts/photo"}
-preview=$("$command" alfred-preview "$1")
+notify_error() {
+  msg="$1"
+  /usr/bin/osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "景序 · Jingxu Photos"' -e 'end run' "$msg" >/dev/null 2>&amp;1 || true
+  exit 1
+}
+
+command=""
+for candidate in \
+  "${JINGXU_PHOTOS_COMMAND:-}" \
+  "${PHOTO_SKILL_COMMAND:-}" \
+  "$HOME/.agents/skills/jingxu-photos/scripts/photo" \
+  "${CODEX_HOME:-$HOME/.codex}/skills/jingxu-photos/scripts/photo" \
+  "$HOME/.claude/skills/jingxu-photos/scripts/photo" \
+  "$HOME/.cursor/skills/jingxu-photos/scripts/photo" \
+  "$HOME/.gemini/config/skills/jingxu-photos/scripts/photo" \
+  "$HOME/.agents/skills/mac-photo-workflow/scripts/photo" \
+  "${CODEX_HOME:-$HOME/.codex}/skills/mac-photo-workflow/scripts/photo" \
+  "$HOME/.claude/skills/mac-photo-workflow/scripts/photo" \
+  "$HOME/.cursor/skills/mac-photo-workflow/scripts/photo"; do
+  if [ -n "$candidate" ] &amp;&amp; [ -x "$candidate" ]; then
+    command="$candidate"
+    break
+  fi
+done
+
+if [ -z "$command" ]; then
+  notify_error "未找到 jingxu-photos Skill，请安装或设置环境变量 JINGXU_PHOTOS_COMMAND"
+fi
+
+err_file=$(mktemp)
+trap 'rm -f "$err_file"' EXIT
+if ! preview=$("$command" alfred-preview "$1" 2>"$err_file"); then
+  err_msg=$(cat "$err_file")
+  notify_error "${err_msg:-生成预览失败}"
+fi
 printf '%s' "$preview"
 </string>
 			</dict>
