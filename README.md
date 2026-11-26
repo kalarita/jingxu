@@ -1,4 +1,6 @@
-# Mac Photo Workflow
+# 景序 · Jingxu Photos
+
+<img src="assets/jingxu-icon.png" alt="景序图标：两张叠放的山景照片" width="128" height="128">
 
 一个面向 macOS 的照片整理与修图工具。可以通过 Codex Skill、命令行或 Alfred 使用。它用 Apple Vision 在本地识别风景场景，结合每张照片的光线选择修图模板，再用 Core Image 生成供审核的预览。
 
