@@ -335,17 +335,25 @@ with tempfile.TemporaryDirectory(prefix="jingxu-state-check-") as temp:
     assert last_photos_payload["wechatAlbum"] == "微信"
     assert "db" in last_photos_payload
 
-    # Trips location-by-month grouping
+    # Trips automatic GPS location-by-month grouping (zero place args + optional filter)
+    trip_auto = workflow.trips_command(argparse.Namespace(
+        days=180, from_date=None, to_date=None, place=None, exclude_place=None, include_home=False,
+        folder="旅行足迹", min_photos=None, include_screenshots=False, include_videos=False, limit=1000, commit=False,
+    ))
+    assert [g["album"] for g in trip_auto["groups"]] == ["2026.7·南京", "2026.8·南京"]
+    assert "places" not in last_photos_payload
+    assert last_photos_payload["includeHome"] is False
+    assert last_photos_payload["folder"] == "旅行足迹"
+    assert last_photos_payload["cachePath"].endswith("geocode-cache.json")
+
     trip_out = workflow.trips_command(argparse.Namespace(
-        days=None, from_date="2026-07-01", to_date="2026-08-31", place=["南京"], exclude_place=None,
+        days=None, from_date="2026-07-01", to_date="2026-08-31", place=["南京"], exclude_place=None, include_home=True,
         folder="南京", min_photos=None, include_screenshots=False, include_videos=True, limit=1000, commit=False,
     ))
-    assert [g["album"] for g in trip_out["groups"]] == ["2026.7·南京", "2026.8·南京"]
     assert last_photos_payload["places"] == ["南京"]
-    assert last_photos_payload["folder"] == "南京"
+    assert last_photos_payload["includeHome"] is True
     assert last_photos_payload["includeVideos"] is True
     assert "fromTimestamp" in last_photos_payload and "toTimestamp" in last_photos_payload
-    assert last_photos_payload["cachePath"].endswith("geocode-cache.json")
 
     # LLM iPhone-slider recipe save / list / show / replan --params-file --save-recipe / reuse --recipe / remove
     params_path = Path(temp) / "llm-params.json"

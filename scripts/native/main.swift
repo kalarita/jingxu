@@ -1296,6 +1296,7 @@ func trips(_ request: JSON) throws -> JSON {
     let limit = request["limit"] as? Int ?? 1000
     let targetPlaces = ((request["places"] as? [String]) ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     let excludePlaces = ((request["excludePlaces"] as? [String]) ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    let includeHome = request["includeHome"] as? Bool == true
     let minPhotos = request["minPhotos"] as? Int ?? (targetPlaces.isEmpty ? 3 : 1)
     let folderName = (request["folder"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
     let cacheURL = (request["cachePath"] as? String).map { URL(fileURLWithPath: $0) }
@@ -1305,13 +1306,24 @@ func trips(_ request: JSON) throws -> JSON {
     struct Candidate {
         let asset: PHAsset
         let key: String
-        let location: CLLocation
+        let created: Date
         let year: Int
         let month: Int
+        let dayKey: String
+        let monthKey: String
+    }
+
+    struct NoLocCandidate {
+        let asset: PHAsset
+        let created: Date
+        let year: Int
+        let month: Int
+        let dayKey: String
     }
 
     let calendar = Calendar.current
     var candidates = [Candidate]()
+    var noLocCandidates = [NoLocCandidate]()
     var scanned = 0
     var withoutLocation = 0
     var skippedScreenshots = 0
@@ -1331,8 +1343,17 @@ func trips(_ request: JSON) throws -> JSON {
             continue
         }
         scanned += 1
-        guard let location = item.location, let created = item.creationDate else {
+        guard let created = item.creationDate else {
             withoutLocation += 1
+            continue
+        }
+        let comps = calendar.dateComponents([.year, .month, .day], from: created)
+        guard let year = comps.year, let month = comps.month, let day = comps.day else { continue }
+        let dayKey = String(format: "%04d-%02d-%02d", year, month, day)
+        let monthKey = String(format: "%04d-%02d", year, month)
+        guard let location = item.location else {
+            withoutLocation += 1
+            noLocCandidates.append(NoLocCandidate(asset: item, created: created, year: year, month: month, dayKey: dayKey))
             continue
         }
         let key = gridKey(for: location)
@@ -1340,9 +1361,7 @@ func trips(_ request: JSON) throws -> JSON {
             cellSampleLocation[key] = location
             cellOrder.append(key)
         }
-        let comps = calendar.dateComponents([.year, .month], from: created)
-        guard let year = comps.year, let month = comps.month else { continue }
-        candidates.append(Candidate(asset: item, key: key, location: location, year: year, month: month))
+        candidates.append(Candidate(asset: item, key: key, created: created, year: year, month: month, dayKey: dayKey, monthKey: monthKey))
     }
 
     var cachedCells = 0
@@ -1369,6 +1388,35 @@ func trips(_ request: JSON) throws -> JSON {
         saveGeoCache(cache, to: cacheURL)
     }
 
+    // Infer home city purely from GPS active months / days distribution
+    var cityMonths = [String: Set<String>]()
+    var cityDays = [String: Set<String>]()
+    var cityCounts = [String: Int]()
+    var totalGeocodedPhotos = 0
+    for item in candidates {
+        guard let geo = cache[item.key], !geo.city.isEmpty else { continue }
+        totalGeocodedPhotos += 1
+        cityMonths[geo.city, default: []].insert(item.monthKey)
+        cityDays[geo.city, default: []].insert(item.dayKey)
+        cityCounts[geo.city, default: 0] += 1
+    }
+    var detectedHome: String?
+    if totalGeocodedPhotos > 0 {
+        let ranked = cityCounts.keys.sorted { a, b in
+            let dA = cityDays[a]?.count ?? 0, dB = cityDays[b]?.count ?? 0
+            if dA != dB { return dA > dB }
+            return (cityCounts[a] ?? 0) > (cityCounts[b] ?? 0)
+        }
+        if let top = ranked.first {
+            let months = cityMonths[top]?.count ?? 0
+            let days = cityDays[top]?.count ?? 0
+            let ratio = Double(cityCounts[top] ?? 0) / Double(totalGeocodedPhotos)
+            if ratio >= 0.35 && (months >= 3 || (months >= 2 && days >= 4)) {
+                detectedHome = top
+            }
+        }
+    }
+
     struct GroupKey: Hashable {
         let year: Int
         let month: Int
@@ -1376,24 +1424,64 @@ func trips(_ request: JSON) throws -> JSON {
         var albumTitle: String { "\(year).\(month)·\(place)" }
     }
 
+    func resolvePlace(for geo: GeoPlace) -> String? {
+        let haystack = "\(geo.city) \(geo.context) \(geo.full)".lowercased()
+        if excludePlaces.contains(where: { haystack.contains($0.lowercased()) }) { return nil }
+        if targetPlaces.isEmpty {
+            guard !geo.city.isEmpty else { return nil }
+            if !includeHome, let home = detectedHome, geo.city == home { return nil }
+            return geo.city
+        }
+        if let hit = targetPlaces.first(where: { haystack.contains($0.lowercased()) }) {
+            return normalizePlaceName(hit)
+        }
+        return nil
+    }
+
     var grouped = [GroupKey: [PHAsset]]()
+    var datedAnchors = [(date: Date, dayKey: String, geo: GeoPlace)]()
     for item in candidates {
         guard let geo = cache[item.key] else { continue }
-        let haystack = "\(geo.city) \(geo.context) \(geo.full)".lowercased()
-        if excludePlaces.contains(where: { haystack.contains($0.lowercased()) }) { continue }
-        let matchedPlace: String?
-        if targetPlaces.isEmpty {
-            matchedPlace = geo.city.isEmpty ? nil : geo.city
-        } else {
-            if let hit = targetPlaces.first(where: { haystack.contains($0.lowercased()) }) {
-                matchedPlace = normalizePlaceName(hit)
-            } else {
-                matchedPlace = nil
-            }
-        }
-        guard let placeLabel = matchedPlace, !placeLabel.isEmpty else { continue }
+        datedAnchors.append((date: item.created, dayKey: item.dayKey, geo: geo))
+        guard let placeLabel = resolvePlace(for: geo), !placeLabel.isEmpty else { continue }
         let gk = GroupKey(year: item.year, month: item.month, place: placeLabel)
         grouped[gk, default: []].append(item.asset)
+    }
+
+    // Temporal interpolation for non-GPS indoor photos taken within the same trip window
+    datedAnchors.sort { $0.date < $1.date }
+    var inferredCount = 0
+    if !datedAnchors.isEmpty {
+        for item in noLocCandidates {
+            var beforeAnchor: (delta: TimeInterval, geo: GeoPlace)?
+            var afterAnchor: (delta: TimeInterval, geo: GeoPlace)?
+            for anchor in datedAnchors where anchor.dayKey == item.dayKey {
+                let diff = anchor.date.timeIntervalSince(item.created)
+                if diff <= 0 {
+                    let absDiff = -diff
+                    if absDiff <= 7200, beforeAnchor == nil || absDiff < beforeAnchor!.delta {
+                        beforeAnchor = (absDiff, anchor.geo)
+                    }
+                } else {
+                    if diff <= 7200, afterAnchor == nil || diff < afterAnchor!.delta {
+                        afterAnchor = (diff, anchor.geo)
+                    }
+                }
+            }
+            var chosenGeo: GeoPlace?
+            if let b = beforeAnchor, let a = afterAnchor, b.geo.city == a.geo.city {
+                chosenGeo = b.geo
+            } else if let b = beforeAnchor, b.delta <= 3600, afterAnchor == nil {
+                chosenGeo = b.geo
+            } else if let a = afterAnchor, a.delta <= 3600, beforeAnchor == nil {
+                chosenGeo = a.geo
+            }
+            if let geo = chosenGeo, let placeLabel = resolvePlace(for: geo), !placeLabel.isEmpty {
+                let gk = GroupKey(year: item.year, month: item.month, place: placeLabel)
+                grouped[gk, default: []].append(item.asset)
+                inferredCount += 1
+            }
+        }
     }
 
     let sortedGroups = grouped
@@ -1450,18 +1538,28 @@ func trips(_ request: JSON) throws -> JSON {
         }
     }
 
+    let discoveredCities: [JSON] = cityCounts
+        .sorted { $0.value > $1.value }
+        .map { city, count in
+            ["city": city, "photos": count, "days": cityDays[city]?.count ?? 0, "months": cityMonths[city]?.count ?? 0]
+        }
+
     var result: JSON = [
         "scanned": scanned,
         "withLocation": candidates.count,
         "withoutLocation": withoutLocation,
+        "inferredWithoutLocation": inferredCount,
         "skippedScreenshots": skippedScreenshots,
         "skippedManagedPreviews": skippedManaged,
         "cachedCells": cachedCells,
         "geocodedCells": geocodedCells,
         "failedCells": failedCells,
+        "discoveredCities": discoveredCities,
+        "includeHome": includeHome,
         "groups": summary,
         "committed": commit,
     ]
+    if let detectedHome { result["detectedHome"] = detectedHome }
     if let folderName { result["folder"] = folderName }
     return result
 }

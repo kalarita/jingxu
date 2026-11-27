@@ -694,6 +694,7 @@ def trips_command(args):
         "limit": args.limit,
         "includeScreenshots": args.include_screenshots,
         "includeVideos": args.include_videos,
+        "includeHome": getattr(args, "include_home", False),
         "cachePath": str(STATE / "geocode-cache.json"),
         "commit": args.commit,
     }
@@ -1004,12 +1005,13 @@ def parse_args():
     archive.add_argument("--commit", action="store_true")
     archive.set_defaults(handler=archive_command)
 
-    trips = commands.add_parser("trips", help="Group photos by location and month into albums like 2026.7·南京")
+    trips = commands.add_parser("trips", help="Auto-discover cities from GPS and group photos by month (YYYY.M·地点)")
     trips.add_argument("--days", type=in_range(1, 3650))
     trips.add_argument("--from", dest="from_date", help="Start date YYYY-MM-DD (inclusive)")
     trips.add_argument("--to", dest="to_date", help="End date YYYY-MM-DD (inclusive)")
-    trips.add_argument("--place", action="append", help="Filter to a place/city name (repeatable), e.g. --place 南京")
-    trips.add_argument("--exclude-place", action="append", help="Exclude a place/city name (repeatable)")
+    trips.add_argument("--place", action="append", help="Optional: narrow to specific place/city name(s)")
+    trips.add_argument("--exclude-place", action="append", help="Optional: manually exclude additional place/city name(s)")
+    trips.add_argument("--include-home", action="store_true", help="Also include the auto-detected home city in trip albums")
     trips.add_argument("--folder", help="Optional Apple Photos folder to nest created YYYY.M·地点 albums under")
     trips.add_argument("--min-photos", type=in_range(1, 500), help="Minimum photos per monthly group")
     trips.add_argument("--include-screenshots", action="store_true")
