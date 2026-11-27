@@ -14,6 +14,7 @@ let legacyAdjustmentIdentifiers: Set<String> = ["local.jingxu-photos", "local.ma
 let pendingTitle = "修图 · 待审核"
 let approvedTitle = "修图 · 通过"
 let redoTitle = "修图 · 重修"
+let rejectedTitle = "修图 · 不修"
 let previewPrefix = "JingxuPhotos-Preview-"
 let managedPrefixes = ["JingxuPhotos-Preview-", "MacPhotoWorkflow-Preview-"]
 
@@ -283,8 +284,8 @@ func plan(_ request: JSON, files: Bool) throws -> JSON {
     return result
 }
 
-func reviewAlbums() throws -> (PHAssetCollection?, PHAssetCollection?, PHAssetCollection?) {
-    (try album(pendingTitle), try album(approvedTitle), try album(redoTitle))
+func reviewAlbums() throws -> (PHAssetCollection?, PHAssetCollection?, PHAssetCollection?, PHAssetCollection?) {
+    (try album(pendingTitle), try album(approvedTitle), try album(redoTitle), try album(rejectedTitle))
 }
 
 let systemKeywordPrefix = "jx:"
@@ -394,11 +395,11 @@ func readPhotoAnnotations(_ url: URL, uuids: Set<String>) throws -> [String: (ke
 func publish(_ request: JSON) throws -> JSON {
     let items = (request["items"] as? [JSON]) ?? []
     guard !items.isEmpty else { return ["items": []] }
-    let (pending, approved, redo) = try reviewAlbums()
+    let (pending, approved, redo, rejected) = try reviewAlbums()
     let pendingIDs = memberIDs(pending)
     var found = [String: PHAsset]()
     let expected = Set(items.compactMap { $0["filename"] as? String })
-    let reviewAssets = collectionAssets(pending) + collectionAssets(approved) + collectionAssets(redo)
+    let reviewAssets = collectionAssets(pending) + collectionAssets(approved) + collectionAssets(redo) + collectionAssets(rejected)
     for existing in reviewAssets {
         if let resource = originalPhoto(existing) {
             let name = resourceFilename(resource)
@@ -442,6 +443,7 @@ func publish(_ request: JSON) throws -> JSON {
                 ?? PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: pendingTitle)
             if approved == nil { _ = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: approvedTitle) }
             if redo == nil { _ = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: redoTitle) }
+            if rejected == nil { _ = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: rejectedTitle) }
             if !originalsToAdd.isEmpty {
                 queue.addAssets(originalsToAdd as NSArray)
             }
@@ -460,26 +462,32 @@ func publish(_ request: JSON) throws -> JSON {
             }
         }
     }
-    return ["items": result, "albums": [pendingTitle, approvedTitle, redoTitle], "pairedOriginalsAdded": originalsToAdd.count]
+    return ["items": result, "albums": [pendingTitle, approvedTitle, redoTitle, rejectedTitle], "pairedOriginalsAdded": originalsToAdd.count]
 }
 
 func review(_ request: JSON) throws -> JSON {
-    let (pending, approved, redo) = try reviewAlbums()
+    let (pending, approved, redo, rejected) = try reviewAlbums()
     let pendingAssetIDs = memberIDs(pending)
     let approvedAssetIDs = memberIDs(approved)
     let redoAssetIDs = memberIDs(redo)
+    let rejectedAssetIDs = memberIDs(rejected)
     let syncPending = (request["syncPending"] as? Bool) ?? true
+    let cleanRejected = (request["cleanRejected"] as? Bool) ?? true
 
-    var pairs = [(previewID: String, originalID: String?)]()
+    var pairs = [(previewID: String, originalID: String?, filename: String?)]()
     if let itemDicts = request["items"] as? [JSON] {
         for entry in itemDicts {
             if let pid = entry["previewID"] as? String {
-                pairs.append((previewID: pid, originalID: entry["originalID"] as? String))
+                pairs.append((
+                    previewID: pid,
+                    originalID: entry["originalID"] as? String,
+                    filename: entry["filename"] as? String
+                ))
             }
         }
     } else {
         for pid in (request["previewIDs"] as? [String] ?? []) {
-            pairs.append((previewID: pid, originalID: nil))
+            pairs.append((previewID: pid, originalID: nil, filename: nil))
         }
     }
 
@@ -493,12 +501,16 @@ func review(_ request: JSON) throws -> JSON {
 
     var toRemoveFromPending = [PHAsset]()
     var seenRemovalIDs = Set<String>()
+    var rejectedPreviewsToDelete = [PHAsset]()
+    var rejectedDeleteIndices = [Int]()
     var result = [JSON]()
-    for pair in pairs {
+    for (idx, pair) in pairs.enumerated() {
         let id = pair.previewID
         let yes = approvedAssetIDs.contains(id)
         let no = redoAssetIDs.contains(id)
-        let decision = yes && no ? "conflict" : no ? "redo" : yes ? "approved" : "pending"
+        let skip = rejectedAssetIDs.contains(id)
+        let matchCount = (yes ? 1 : 0) + (no ? 1 : 0) + (skip ? 1 : 0)
+        let decision = matchCount >= 2 ? "conflict" : skip ? "rejected" : no ? "redo" : yes ? "approved" : "pending"
         let uuid = id.split(separator: "/").first?.lowercased() ?? ""
         let rawAnn = annotations[uuid]
         let allKW = rawAnn?.keywords ?? []
@@ -515,7 +527,7 @@ func review(_ request: JSON) throws -> JSON {
             "userNote": userNote,
             "needsLLM": needsLLM,
         ]
-        if syncPending && (decision == "approved" || decision == "redo") {
+        if syncPending && (decision == "approved" || decision == "redo" || decision == "rejected") {
             if pendingAssetIDs.contains(id), !seenRemovalIDs.contains(id), let pAsset = asset(id) {
                 toRemoveFromPending.append(pAsset)
                 seenRemovalIDs.insert(id)
@@ -524,6 +536,14 @@ func review(_ request: JSON) throws -> JSON {
                 toRemoveFromPending.append(oAsset)
                 seenRemovalIDs.insert(oid)
             }
+        }
+        if cleanRejected && decision == "rejected",
+           let fname = pair.filename,
+           id != pair.originalID,
+           let pAsset = asset(id),
+           managedName(pAsset, expected: fname) {
+            rejectedPreviewsToDelete.append(pAsset)
+            rejectedDeleteIndices.append(idx)
         }
         result.append(row)
     }
@@ -536,8 +556,32 @@ func review(_ request: JSON) throws -> JSON {
         removedFromPending = toRemoveFromPending.count
     }
 
-    var out: JSON = ["items": result, "removedFromPending": removedFromPending]
+    var rejectedDeleted = 0
+    var rejectedCleanupWarning: String?
+    if !rejectedPreviewsToDelete.isEmpty {
+        do {
+            try changes {
+                if let rejected {
+                    PHAssetCollectionChangeRequest(for: rejected)?.removeAssets(rejectedPreviewsToDelete as NSArray)
+                }
+                PHAssetChangeRequest.deleteAssets(rejectedPreviewsToDelete as NSArray)
+            }
+            rejectedDeleted = rejectedPreviewsToDelete.count
+            for idx in rejectedDeleteIndices {
+                result[idx]["previewDeleted"] = true
+            }
+        } catch {
+            rejectedCleanupWarning = describe(error)
+        }
+    }
+
+    var out: JSON = [
+        "items": result,
+        "removedFromPending": removedFromPending,
+        "rejectedDeleted": rejectedDeleted,
+    ]
     if let annotationWarning { out["annotationWarning"] = annotationWarning }
+    if let rejectedCleanupWarning { out["rejectedCleanupWarning"] = rejectedCleanupWarning }
     return out
 }
 
@@ -762,7 +806,7 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
     let filename = try string(request, "filename")
     let parameters = try decode(Parameters.self, request["parameters"])
     try parameters.validated()
-    let (pending, approved, redo) = try reviewAlbums()
+    let (pending, approved, redo, rejected) = try reviewAlbums()
 
     let original: PHAsset
     if isShared {
@@ -778,7 +822,7 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
             }
             guard let preview = asset(previewID), managedName(preview, expected: filename),
                   !PHAssetResource.assetResources(for: preview).contains(where: { $0.type == .adjustmentData }),
-                  memberIDs(approved).contains(previewID), !memberIDs(redo).contains(previewID)
+                  memberIDs(approved).contains(previewID), !memberIDs(redo).contains(previewID), !memberIDs(rejected).contains(previewID)
             else { throw FlowError("Preview must be in the approval album only") }
             original = imported
         } else {
@@ -787,7 +831,7 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
             }
             guard let preview = asset(previewID), managedName(preview, expected: filename),
                   !PHAssetResource.assetResources(for: preview).contains(where: { $0.type == .adjustmentData }),
-                  memberIDs(approved).contains(previewID), !memberIDs(redo).contains(previewID)
+                  memberIDs(approved).contains(previewID), !memberIDs(redo).contains(previewID), !memberIDs(rejected).contains(previewID)
             else { throw FlowError("Preview must be in the approval album only") }
             guard version(shared) == (request["version"] as? String) else {
                 throw FlowError("Shared album photo changed after the plan; start a new plan")
@@ -817,7 +861,7 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
         }
         guard let preview = asset(previewID), managedName(preview, expected: filename),
               !PHAssetResource.assetResources(for: preview).contains(where: { $0.type == .adjustmentData }),
-              memberIDs(approved).contains(previewID), !memberIDs(redo).contains(previewID)
+              memberIDs(approved).contains(previewID), !memberIDs(redo).contains(previewID), !memberIDs(rejected).contains(previewID)
         else { throw FlowError("Preview must be in the approval album only") }
         guard version(personal) == (request["version"] as? String) else {
             throw FlowError("Original changed after the plan; start a new plan")
@@ -932,8 +976,10 @@ func applyOne(_ request: JSON, network: Bool, scratch: URL, trackedImportID: ino
     guard let latest = asset(original.localIdentifier), version(latest) == version(original),
           !PHAssetResource.assetResources(for: latest).contains(where: { $0.type == .adjustmentData })
     else { throw FlowError("Original changed during rendering; start a new plan") }
-    let (_, latestApproval, latestRedo) = try reviewAlbums()
-    guard memberIDs(latestApproval).contains(previewID), !memberIDs(latestRedo).contains(previewID),
+    let (_, latestApproval, latestRedo, latestRejected) = try reviewAlbums()
+    guard memberIDs(latestApproval).contains(previewID),
+          !memberIDs(latestRedo).contains(previewID),
+          !memberIDs(latestRejected).contains(previewID),
           let latestPreview = asset(previewID), version(latestPreview) == version(preview) else {
         throw FlowError("Review changed during rendering; check the approval albums")
     }
@@ -1564,6 +1610,62 @@ func trips(_ request: JSON) throws -> JSON {
     return result
 }
 
+func cleanupReviewAlbums(_ request: JSON) throws -> JSON {
+    let (pending, approved, redo, rejected) = try reviewAlbums()
+    let albums: [(String, PHAssetCollection?)] = [
+        (pendingTitle, pending), (approvedTitle, approved), (redoTitle, redo), (rejectedTitle, rejected),
+    ]
+    var previewsToDelete = [PHAsset]()
+    var seenPreviews = Set<String>()
+    var unlinks = [(PHAssetCollection, [PHAsset])]()
+    var totalUnlinked = 0
+    for (_, col) in albums {
+        guard let col else { continue }
+        var nonPreviews = [PHAsset]()
+        for item in collectionAssets(col) {
+            if let res = originalPhoto(item), isManagedPreviewName(resourceFilename(res)) {
+                if !seenPreviews.contains(item.localIdentifier) {
+                    previewsToDelete.append(item)
+                    seenPreviews.insert(item.localIdentifier)
+                }
+            } else {
+                nonPreviews.append(item)
+            }
+        }
+        if !nonPreviews.isEmpty {
+            unlinks.append((col, nonPreviews))
+            totalUnlinked += nonPreviews.count
+        }
+    }
+    let commit = request["commit"] as? Bool == true
+    let ensureRejectedAlbum = request["ensureAlbums"] as? Bool == true
+    if commit {
+        if !unlinks.isEmpty || (ensureRejectedAlbum && rejected == nil) {
+            try changes {
+                for (col, assets) in unlinks {
+                    PHAssetCollectionChangeRequest(for: col)?.removeAssets(assets as NSArray)
+                }
+                if ensureRejectedAlbum && rejected == nil {
+                    _ = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: rejectedTitle)
+                }
+            }
+        }
+        if !previewsToDelete.isEmpty {
+            try changes {
+                PHAssetChangeRequest.deleteAssets(previewsToDelete as NSArray)
+            }
+        }
+    }
+    return [
+        "eligiblePreviews": previewsToDelete.count,
+        "eligibleUnlinkedOriginals": totalUnlinked,
+        "removed": commit ? previewsToDelete.count : 0,
+        "unlinkedOriginals": commit ? totalUnlinked : 0,
+        "albums": [pendingTitle, approvedTitle, redoTitle, rejectedTitle],
+        "committed": commit,
+    ]
+}
+
 func dispatch(_ request: JSON, scratch: URL) throws -> JSON {
     let action = try string(request, "action")
     switch action {
@@ -1582,6 +1684,7 @@ func dispatch(_ request: JSON, scratch: URL) throws -> JSON {
     case "apply": return apply(request, scratch: scratch)
     case "revert": return try revert(request)
     case "cleanup": return try cleanup(request)
+    case "cleanup-albums": return try cleanupReviewAlbums(request)
     default: throw FlowError("Unknown operation: \(action)")
     }
 }

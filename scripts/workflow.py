@@ -495,13 +495,14 @@ def publishable(row):
     return row["source"] in {"photos", "shared-album"} and bool(analysis.get("preview")) and not is_preview_only(row) and not row.get("cleaned")
 
 
-def refresh_review(manifest, job, *, sync_pending=True, library=None):
+def refresh_review(manifest, job, *, sync_pending=True, clean_rejected=True, library=None):
     chosen = [row for row in job["items"] if row.get("previewID") and not row.get("cleaned")]
     if not chosen:
         return {}
     review_items = [
         {
             "previewID": row["previewID"],
+            "filename": row["filename"],
             **({"originalID": row["id"]} if row.get("source") == "photos" else {}),
         }
         for row in chosen
@@ -511,8 +512,10 @@ def refresh_review(manifest, job, *, sync_pending=True, library=None):
         items=review_items,
         db=source_database(library),
         syncPending=sync_pending,
+        cleanRejected=clean_rejected,
     )
     by_preview = {entry["previewID"]: entry for entry in response["items"]}
+    rejected_ids = []
     for row in chosen:
         info = by_preview[row["previewID"]]
         row["review"] = info["decision"]
@@ -520,7 +523,12 @@ def refresh_review(manifest, job, *, sync_pending=True, library=None):
         row["userKeywords"] = info.get("userKeywords", [])
         row["userNote"] = info.get("userNote", "")
         row["needsLLM"] = bool(info.get("needsLLM", False))
+        if info.get("previewDeleted"):
+            row["cleaned"] = True
+        if info["decision"] == "rejected":
+            rejected_ids.append(row["id"])
     write_json(manifest, job)
+    record_applied_for_incremental(rejected_ids)
     return response
 
 
@@ -563,13 +571,17 @@ def review_command(args):
         manifest,
         job,
         sync_pending=not getattr(args, "no_sync_pending", False),
+        clean_rejected=not getattr(args, "keep_rejected", False),
         library=getattr(args, "library", None),
     )
     out = summarize(manifest, job)
     if meta:
         out["removedFromPending"] = meta.get("removedFromPending", 0)
+        out["rejectedDeleted"] = meta.get("rejectedDeleted", 0)
         if meta.get("annotationWarning"):
             out["annotationWarning"] = meta["annotationWarning"]
+        if meta.get("rejectedCleanupWarning"):
+            out["rejectedCleanupWarning"] = meta["rejectedCleanupWarning"]
     return out
 
 
@@ -628,11 +640,15 @@ def revert_command(args):
 
 
 def cleanup_command(args):
+    if getattr(args, "all_review_albums", False):
+        return native("cleanup-albums", commit=args.commit, ensureAlbums=True)
+    if not args.job:
+        raise WorkflowError("Provide a JOB ID or pass --all-review-albums")
     manifest, job = open_job(args.job)
-    refresh_review(manifest, job)
+    refresh_review(manifest, job, clean_rejected=False)
     rows = [
         row for row in selected_rows(job, args.item) if row.get("previewID") and not row.get("cleaned")
-        and (args.include_pending or row.get("status") in {"applied", "reverted"} or row.get("review") == "redo")
+        and (args.include_pending or row.get("status") in {"applied", "reverted"} or row.get("review") in {"redo", "rejected"})
     ]
     if not args.commit or not rows:
         return {"job": job["id"], "eligible": [row["number"] for row in rows], "removed": 0, "committed": args.commit}
@@ -981,14 +997,20 @@ def parse_args():
         ("publish", publish_command), ("review", review_command), ("apply", apply_command), ("cleanup", cleanup_command),
     ):
         command = commands.add_parser(name)
-        options_for_job(command, multiple=name != "review", commit=name != "review")
-        if name == "review":
-            command.add_argument("--no-sync-pending", action="store_true", help="Do not auto-remove decided items from 待审核")
-            command.add_argument("--library")
-        if name == "apply":
-            command.add_argument("--keep-previews", action="store_true", help="Keep approved preview assets instead of auto-deleting after apply")
         if name == "cleanup":
+            command.add_argument("job", nargs="?")
+            command.add_argument("--item", action="append", type=int)
+            command.add_argument("--commit", action="store_true")
             command.add_argument("--include-pending", action="store_true")
+            command.add_argument("--all-review-albums", action="store_true", help="Clean all managed previews and unlink originals across all 4 review albums")
+        else:
+            options_for_job(command, multiple=name != "review", commit=name != "review")
+            if name == "review":
+                command.add_argument("--no-sync-pending", action="store_true", help="Do not auto-remove decided items from 待审核")
+                command.add_argument("--keep-rejected", action="store_true", help="Keep rejected previews instead of auto-deleting")
+                command.add_argument("--library")
+            if name == "apply":
+                command.add_argument("--keep-previews", action="store_true", help="Keep approved preview assets instead of auto-deleting after apply")
         command.set_defaults(handler=handler)
 
     revert = commands.add_parser("revert")

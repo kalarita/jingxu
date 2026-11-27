@@ -276,6 +276,8 @@ with tempfile.TemporaryDirectory(prefix="jingxu-state-check-") as temp:
             return {"status": "reverted"}
         if action == "cleanup":
             return {"removed": 1}
+        if action == "cleanup-albums":
+            return {"eligiblePreviews": 2, "eligibleUnlinkedOriginals": 1, "removed": 2 if data["commit"] else 0, "unlinkedOriginals": 1 if data["commit"] else 0, "committed": data["commit"]}
         if action == "archive":
             last_photos_payload.clear()
             last_photos_payload.update(data)
@@ -325,6 +327,7 @@ with tempfile.TemporaryDirectory(prefix="jingxu-state-check-") as temp:
     assert reverted_ids == ["personal-clone-99"]
     sh_args.item = None
     assert workflow.cleanup_command(sh_args)["removed"] == 1
+    assert workflow.cleanup_command(argparse.Namespace(job=None, item=None, commit=True, include_pending=False, all_review_albums=True))["removed"] == 2
 
     # WeChat-only archive passes screenshots=False and optional custom album title
     arch = workflow.archive_command(argparse.Namespace(
